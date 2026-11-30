@@ -306,7 +306,9 @@ class TestPluginPaths:
         plugin.portfolio.request_historical_data.return_value = 7
         plugin.subscribe_live_bars(_pair("USD", "JPY"), on_bar=lambda b: None)
         on_bar = plugin.portfolio.request_historical_data.call_args.kwargs["on_bar"]
-        on_bar(_bars(1)[0])
+        bar = _bars(1)[0]
+        bar.volume = 100        # a traded bar: volume -1 TRADES bars are not recorded
+        on_bar(bar)
         import sqlite3
         con = sqlite3.connect(db)
         syms = {r[0] for r in con.execute("select symbol from bars")}
@@ -438,3 +440,43 @@ class TestOneDatabase:
         assert bar_store.parse_duration("180_D") == timedelta(days=180)
         with pytest.raises(ValueError):
             bar_store.parse_duration("6 Q")
+
+
+# ---------------------------------------------------------------------------
+# Live recording: IB's off-hours "no trades" placeholders are not stored
+# ---------------------------------------------------------------------------
+
+class TestRecordBarPlaceholders:
+    """The use_rth keep-up-to-date stream sends TRADES bars with volume -1
+    off-hours (GLD 23:50 ET, 2026-11-25 and Thanksgiving night). Stored,
+    they sat in the RTH series as bars that never traded and split its
+    coverage into islands."""
+
+    def _stored(self, path, symbol):
+        import sqlite3
+        con = sqlite3.connect(path)
+        try:
+            return con.execute("select volume from bars where symbol=?",
+                               (symbol,)).fetchall()
+        finally:
+            con.close()
+
+    def test_trades_placeholder_not_recorded(self, db):
+        store = BarStore(db)
+        t0 = int(START.timestamp())
+        historical.record_bar(store, _stk(), "5 mins", "TRADES", True, _bar(t0))
+        assert self._stored(db, "GLD") == []
+        assert _coverage(db, "GLD") == []
+
+    def test_trades_bar_with_volume_recorded(self, db):
+        store = BarStore(db)
+        bar = _bar(int(START.timestamp()))
+        bar.volume = 1200
+        historical.record_bar(store, _stk(), "5 mins", "TRADES", True, bar)
+        assert self._stored(db, "GLD") == [(1200,)]
+
+    def test_midpoint_bars_keep_their_minus_one_volume(self, db):
+        store = BarStore(db)
+        historical.record_bar(store, _pair(), "5 mins", "MIDPOINT", False,
+                              _bar(int(START.timestamp())))
+        assert len(_coverage(db, "USD.JPY")) == 1

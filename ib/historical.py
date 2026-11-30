@@ -134,5 +134,19 @@ def cached_bars(portfolio, store, contract, start_dt: datetime, end_dt: datetime
 
 def record_bar(store, contract, bar_size: str, what_to_show: str,
                use_rth: bool, bar) -> None:
-    """Write one live bar under the same series key cached_bars uses."""
+    """Write one live bar under the same series key cached_bars uses.
+
+    A TRADES bar with negative volume is not written. That is IB's
+    placeholder for "no trades": the keep-up-to-date stream sends it off-hours
+    even on a use_rth series (GLD 23:50-00:00 ET, 2026-11-25 and Thanksgiving
+    night). Stored, it sits in the RTH series as a bar that never traded, and
+    its coverage entry carves the series into islands. Other what_to_show
+    types report volume -1 on every bar, so they are left alone.
+    """
+    if what_to_show == "TRADES":
+        try:
+            if float(getattr(bar, "volume", 0)) < 0:
+                return
+        except (TypeError, ValueError):
+            pass
     store.insert_bar(series_symbol(contract), bar_size, what_to_show, use_rth, bar)
