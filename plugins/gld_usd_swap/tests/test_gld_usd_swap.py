@@ -1,7 +1,9 @@
 """
 Unit tests for plugins/gld_usd_swap/plugin.py
 """
+from collections import deque
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from unittest.mock import Mock
 import pytest
 
@@ -1743,3 +1745,345 @@ class TestWarmUpSessions:
                 + _make_day_bars("UUP", "20260925", 1, 1)}
         out = last_sessions(bars, 1, anchor="GLD")
         assert {b.date[:8] for b in out["UUP"]} == {"20260925"}
+
+
+# ---------------------------------------------------------------------------
+# One push per completed bar — IB re-delivers every bar many times
+# ---------------------------------------------------------------------------
+
+def _bar_at(hhmm, close, day="20261124"):
+    return Mock(date=f"{day} {hhmm}:00 US/Eastern", close=close, open=close)
+
+
+def _times(start="10:00", n=25):
+    h, m = map(int, start.split(":"))
+    out = []
+    for _ in range(n):
+        out.append(f"{h:02d}:{m:02d}")
+        m += 5
+        if m >= 60:
+            h, m = h + 1, m - 60
+    return out
+
+
+class TestOneBarPerBar:
+    """historicalDataUpdate re-sends the forming bar every few seconds, and
+    every resubscription replays the day's bars. Live, each delivery was
+    pushed as a bar, so the 5/20-bar SMAs spanned ~25 s / 100 s of quotes:
+    UUP's fast and slow SMAs were identical at 35 of 35 closes and the
+    regime never left cash. These pin one push per completed bar."""
+
+    def _deliver(self, plugin, symbol, times, closes, updates_per_bar=1, is_live=True):
+        for t, c in zip(times, closes):
+            for _ in range(updates_per_bar):
+                plugin._on_bar(symbol, _bar_at(t, c), is_live=is_live)
+
+    def test_forming_bar_updates_push_once_with_final_close(self, tmp_path):
+        plugin = _make_plugin(tmp_path)
+        for c in (29.60, 29.61, 29.62):                 # three updates, one bar
+            plugin._on_bar("UUP", _bar_at("10:00", c), is_live=True)
+        assert len(plugin._uup.closes) == 0             # still forming
+        plugin._on_bar("UUP", _bar_at("10:05", 29.63), is_live=True)
+        assert list(plugin._uup.closes) == [29.62]      # once, its last close
+
+    def test_repeated_updates_match_one_push_per_bar(self, tmp_path):
+        from plugins.gld_usd_swap.plugin import _InstrumentState, _INIT_DERIV_UUP
+        plugin = _make_plugin(tmp_path)
+        times = _times(n=26)
+        closes = [29.70 - 0.004 * i for i in range(26)]
+        self._deliver(plugin, "UUP", times, closes, updates_per_bar=30)
+
+        ref = _InstrumentState(_INIT_DERIV_UUP)
+        for c in closes[:-1]:                           # last bar still forming
+            ref.push(c, plugin.vol_window, plugin.derivative_percentile,
+                     plugin.fast_bars, plugin.slow_bars)
+        assert list(plugin._uup.closes) == list(ref.closes)
+        assert plugin._uup.fast_sma == ref.fast_sma
+        assert plugin._uup.slow_sma == ref.slow_sma
+
+    def test_falling_usd_votes_gold_despite_flat_quotes(self, tmp_path):
+        """The live failure: USD weakening bar over bar, but each bar's
+        updates repeat one midpoint. Per-update pushes tie fast and slow
+        (→ cash); per-bar pushes see the trend."""
+        plugin = _make_plugin(tmp_path)
+        times = _times(n=26)
+        self._deliver(plugin, "UUP", times,
+                      [29.70 - 0.005 * i for i in range(26)], updates_per_bar=30)
+        self._deliver(plugin, "TLT", times,
+                      [80.00 + 0.02 * i for i in range(26)], updates_per_bar=30)
+        assert plugin._uup.fast_sma < plugin._uup.slow_sma
+        plugin._recompute_regime()
+        assert plugin._regime == REGIME_GOLD
+
+    def test_backfill_replay_after_reconnect_is_not_recounted(self, tmp_path):
+        plugin = _make_plugin(tmp_path)
+        times = _times(n=25)
+        closes = [29.70 - 0.004 * i for i in range(25)]
+        self._deliver(plugin, "UUP", times, closes, updates_per_bar=5)
+        before = list(plugin._uup.closes)
+        sma = (plugin._uup.fast_sma, plugin._uup.slow_sma)
+
+        # nightly Gateway restart → resubscribe → the whole day replayed
+        self._deliver(plugin, "UUP", times, closes, is_live=False)
+        assert list(plugin._uup.closes) == before
+        assert (plugin._uup.fast_sma, plugin._uup.slow_sma) == sma
+
+    def test_close_decision_sees_signal_bars_completed_by_gld(self, tmp_path):
+        """At 15:45:05 GLD's 15:45 bar fires the close decision, usually
+        before UUP's 15:45 bar exists. UUP's 15:40 bar is complete by then
+        and must already be in the SMA the decision reads."""
+        plugin = _make_plugin(tmp_path)
+        seen = []
+        plugin._handle_session_event = lambda ts: seen.append(
+            (ts.strftime("%H:%M"), plugin._uup.closes[-1] if plugin._uup.closes else None))
+        plugin._on_bar("UUP", _bar_at("15:35", 29.60), is_live=True)
+        plugin._on_bar("UUP", _bar_at("15:40", 29.61), is_live=True)
+        plugin._on_bar("UUP", _bar_at("15:40", 29.65), is_live=True)   # final 15:40 close
+        plugin._on_bar("GLD", _bar_at("15:45", 325.0), is_live=True)
+        assert seen == [("15:45", 29.65)]
+
+    def test_unparseable_bar_updates_price_only(self, tmp_path):
+        plugin = _make_plugin(tmp_path)
+        plugin._on_bar("UUP", _bar_at("10:00", 29.60), is_live=True)
+        plugin._on_bar("UUP", Mock(date="garbage", close=29.99), is_live=True)
+        plugin._on_bar("UUP", _bar_at("10:05", 29.61), is_live=True)
+        assert list(plugin._uup.closes) == [29.60]
+        assert plugin._uup.price == 29.61
+
+    def test_gld_meta_counts_bars_not_updates(self, tmp_path):
+        plugin = _make_plugin(tmp_path)
+        self._deliver(plugin, "GLD", _times(n=4), [325.0, 325.5, 326.0, 326.5],
+                      updates_per_bar=10)
+        assert list(plugin._gld_meta_closes) == [325.0, 325.5, 326.0]
+        assert plugin._gld_price == 326.5
+
+    def test_warm_up_bars_are_not_recounted_by_subscription_backfill(self, tmp_path):
+        plugin = _make_plugin(tmp_path)
+        plugin.portfolio = Mock()
+        day = {s: _make_day_bars(s, d, p, p + 1) for s, d, p in
+               (("GLD", "20260925", 400.0), ("UUP", "20260925", 28.0),
+                ("TLT", "20260925", 80.0), ("RINF", "20260925", 32.0))}
+        plugin.get_bars_cached = lambda contract, start_dt, end_dt, **kw: day[contract.symbol]
+        plugin._warm_up_from_history()
+        n = len(plugin._uup.closes)
+        assert n == 75                                  # 76 bars, last still forming
+        for b in day["UUP"]:                            # subscription replays the day
+            plugin._on_bar("UUP", b, is_live=False)
+        assert len(plugin._uup.closes) == n
+
+
+# ---------------------------------------------------------------------------
+# Reset-cadence: one full pause cycle, end to end
+# ---------------------------------------------------------------------------
+#
+# The tests above check each step with the order placers stubbed out. These
+# drive a whole pause through the path the live engine uses: 09:30 / 15:45
+# GLD bars into _on_bar, real order construction, a broker that numbers and
+# records every order, fills back through on_order_fill, and the holdings
+# ledger in between. Nothing in this path has run against IB — not live
+# (overlay disabled) and not on paper (trigger never fired).
+
+_CYCLE_DAYS = ["20261201", "20261202", "20261203", "20261204",
+               "20261207", "20261208", "20261209", "20261210"]
+
+
+def _cycle_plugin(tmp_path, monkeypatch, permitted, backfill=([], False)):
+    """A started plugin with the overlay on: 3-day lookback, 3-day pause,
+    -8% trigger, $10,000 cash. `permitted` is what the broker's whatIf check
+    answers; `backfill` is what the history reconstruction returns."""
+    import plugins.gld_usd_swap.plugin as mod
+    monkeypatch.setattr(mod, "fetch_market_calendar", lambda *a, **k: None)
+
+    orders = []
+
+    def place(contract, order, decision_price=None):
+        oid = 500 + len(orders)
+        orders.append({"oid": oid, "symbol": contract.symbol,
+                       "action": order.action, "type": order.orderType,
+                       "qty": int(order.totalQuantity),
+                       "tag": order.orderRef.split(":")[3]})
+        return oid
+
+    broker = Mock(positions=[])
+    broker.place_order_custom.side_effect = place
+    broker.check_short_selling_permitted.side_effect = lambda c, n: {
+        "permitted": permitted, "raw": {},
+        "reject_reason": None if permitted else "cash account"}
+    broker.orders = orders
+
+    plugin = _make_plugin(tmp_path)
+    plugin.load()
+    if not plugin.load_state():                      # first start: configure
+        plugin.reset_cadence_enabled = True
+        plugin.reset_lookback_days = 3
+        plugin.reset_cooldown_days = 3
+        plugin.reset_threshold = -0.08
+        plugin.allocation_dollars = 10_000.0
+        plugin._daily_returns = deque(maxlen=3)
+        plugin.holdings.add_cash(10_000.0)
+        plugin.save_holdings()
+    plugin.portfolio = broker
+    plugin.get_bars_cached = lambda *a, **k: []
+    plugin._resync_from_broker = lambda: None
+    plugin._compute_reset_cadence_backfill = lambda n: backfill
+    plugin.start()
+    return plugin, broker
+
+
+def _session(plugin, broker, day, hhmm, gld, gll=None, fills=True):
+    """Deliver one decision bar (GLL's first, as its own feed would) with the
+    wall clock 5 s into it, then fill every order it produced at the bar's
+    price. Returns those orders."""
+    plugin._now_ny = lambda: datetime.strptime(
+        f"{day} {hhmm}:05", "%Y%m%d %H:%M:%S").replace(tzinfo=ZoneInfo("America/New_York"))
+    if gll is not None:
+        plugin._on_bar("GLL", _bar_at(hhmm, gll, day), is_live=True)
+    n = len(broker.orders)
+    plugin._on_bar("GLD", _bar_at(hhmm, gld, day), is_live=True)
+    new = broker.orders[n:]
+    if fills:
+        for o in new:
+            px = gld if o["symbol"] == "GLD" else gll
+            plugin.on_order_fill(Mock(order_id=o["oid"], filled_quantity=o["qty"],
+                                      avg_fill_price=px))
+    return [(o["symbol"], o["action"], o["type"], o["qty"], o["tag"]) for o in new]
+
+
+def _gld(plugin):
+    return plugin._current_gld_shares_signed()
+
+
+class TestResetCadencePauseCycle:
+    """Buy, drawdown, trigger, short through zero, three paused days of
+    cover-at-open / re-short-at-close, pause ends, back to buying long."""
+
+    def _run_until_trigger(self, plugin, broker, gll=None, before_trigger=None):
+        d = _CYCLE_DAYS
+        assert _session(plugin, broker, d[0], "15:45", 100.0, gll) == [
+            ("GLD", "BUY", "MOC", 100, "BUY")]
+        # Three closes down: -4.0%, -3.1%, -3.2% → trailing -10% < -8%.
+        for day, px_open, px_close in ((d[1], 97.0, 96.0), (d[2], 95.0, 93.0)):
+            assert _session(plugin, broker, day, "09:30", px_open, gll) == []   # holds
+            assert _session(plugin, broker, day, "15:45", px_close, gll) == []  # rolls
+        assert _session(plugin, broker, d[3], "09:30", 92.0, gll) == []
+        assert plugin._reset_cooldown_remaining == 0
+        if before_trigger:
+            before_trigger()
+        return _session(plugin, broker, d[3], "15:45", 90.0, gll)
+
+    def test_short_cycle(self, tmp_path, monkeypatch):
+        plugin, broker = _cycle_plugin(tmp_path, monkeypatch, permitted=True)
+        assert plugin._short_selling_permitted is True       # whatIf ran at start
+        d = _CYCLE_DAYS
+
+        # Trigger evening: ONE order closes the 100 long and opens a 100 short.
+        assert self._run_until_trigger(plugin, broker) == [
+            ("GLD", "SELL", "MOC", 200, "SHORT_OPEN")]
+        assert plugin._reset_cooldown_remaining == 3
+        assert _gld(plugin) == -100 and plugin._short_gld and not plugin._holding_gld
+        assert plugin._current_nav() == pytest.approx(9_000.0)
+
+        # Paused days: cover at the open, re-short sized off NAV at the close.
+        expect = [
+            (d[4], 91.0, 92.0, 100, 96, 2),   # 8,900 / 92 → 96
+            (d[5], 93.0, 94.0,  96, 93, 1),   # 8,804 / 94 → 93
+        ]
+        for day, px_open, px_close, cover, short, left in expect:
+            assert _session(plugin, broker, day, "09:30", px_open) == [
+                ("GLD", "BUY", "MKT", cover, "SHORT_COVER")]
+            assert _gld(plugin) == 0 and not plugin._short_gld
+            assert plugin._reset_cooldown_remaining == left
+            assert _session(plugin, broker, day, "15:45", px_close) == [
+                ("GLD", "SELL", "MOC", short, "SHORT_OPEN")]
+            assert _gld(plugin) == -short
+            assert len(plugin._daily_returns) == 0           # frozen while paused
+
+        # Last paused open: cover, and the pause is over.
+        assert _session(plugin, broker, d[6], "09:30", 95.0) == [
+            ("GLD", "BUY", "MKT", 93, "SHORT_COVER")]
+        assert plugin._reset_cooldown_remaining == 0
+        assert plugin.holdings.current_cash == pytest.approx(8_711.0)
+
+        # First normal close: long again, and the trigger window starts fresh.
+        assert _session(plugin, broker, d[6], "15:45", 96.0) == [
+            ("GLD", "BUY", "MOC", 90, "BUY")]
+        assert _gld(plugin) == 90 and plugin._holding_gld and not plugin._short_gld
+        assert len(plugin._daily_returns) == 1
+        assert _session(plugin, broker, d[7], "09:30", 97.0) == []
+        # Every order in the cycle went through the broker exactly once.
+        assert len(broker.orders) == 8
+
+    def test_gll_fallback_cycle(self, tmp_path, monkeypatch):
+        """The live account has never been asked whether it can short
+        (short_selling_permitted is null there). A refusal must route the
+        pause through GLL at half notional, never a GLD short."""
+        plugin, broker = _cycle_plugin(tmp_path, monkeypatch, permitted=False)
+        assert plugin._short_selling_permitted is False
+        d = _CYCLE_DAYS
+
+        # Trigger evening: sell the long, buy GLL for half of NAV (9,000/2/30).
+        assert self._run_until_trigger(plugin, broker, gll=30.0) == [
+            ("GLD", "SELL", "MKT", 100, "SELL"),
+            ("GLL", "BUY", "MOC", 150, "GLL_OPEN")]
+        assert _gld(plugin) == 0 and plugin._holding_gll
+        for day, left in ((d[4], 2), (d[5], 1), (d[6], 0)):
+            assert _session(plugin, broker, day, "09:30", 91.0, gll=30.0) == [
+                ("GLL", "SELL", "MKT", 150, "GLL_CLOSE")]
+            assert not plugin._holding_gll
+            assert plugin._reset_cooldown_remaining == left
+            if left:
+                assert _session(plugin, broker, day, "15:45", 91.0, gll=30.0) == [
+                    ("GLL", "BUY", "MOC", 150, "GLL_OPEN")]
+        assert not any(o["symbol"] == "GLD" and o["tag"] == "SHORT_OPEN"
+                       for o in broker.orders)
+        assert _session(plugin, broker, d[6], "15:45", 90.0, gll=30.0) == [
+            ("GLD", "BUY", "MOC", 100, "BUY")]
+
+    @pytest.mark.xfail(strict=True, reason=(
+        "BUG: with no GLL price the hedge sizes to 0 shares and the skip is "
+        "logged only when gll_price > 0 — the GLD long is sold, the trigger "
+        "alert promises a GLL hedge, and nothing says none was placed"))
+    def test_gll_hedge_without_a_price_is_not_silent(self, tmp_path, monkeypatch, caplog):
+        import logging
+        plugin, broker = _cycle_plugin(tmp_path, monkeypatch, permitted=False)
+        caplog.set_level(logging.WARNING)
+        placed = self._run_until_trigger(plugin, broker, gll=None,      # GLL feed dead
+                                         before_trigger=caplog.clear)
+        assert placed == [("GLD", "SELL", "MKT", 100, "SELL")]          # long sold anyway
+        assert plugin._reset_cooldown_remaining == 3                    # paused, unhedged
+        # The trigger alert announces "(1/2 GLL fallback)", so a hedge is
+        # promised; nothing then says it was never placed. The skip message
+        # exists, but only for a GLL price that sizes to 0 shares.
+        assert "hedge skipped" in caplog.text
+
+    def test_gll_hedge_sizes_off_a_stale_price(self, tmp_path, monkeypatch):
+        """Documents current behaviour: the hedge is sized from whatever GLL
+        price arrived last, however old. Paper saw the GLL feed deliver
+        nothing for whole sessions."""
+        plugin, broker = _cycle_plugin(tmp_path, monkeypatch, permitted=False)
+        plugin._on_bar("GLL", _bar_at("15:40", 60.0, _CYCLE_DAYS[0]), is_live=True)  # last print
+        placed = self._run_until_trigger(plugin, broker, gll=None)           # feed dead since
+        assert ("GLL", "BUY", "MOC", 75, "GLL_OPEN") in placed               # 4,500 / $60
+
+    @pytest.mark.xfail(strict=True, reason=(
+        "BUG: a restart mid-pause finds the trigger window empty (cleared on "
+        "trigger, frozen while paused), treats that as a fresh enable and "
+        "backfills it from market history — the drawdown that caused the "
+        "pause — so the first post-pause close re-triggers another pause"))
+    def test_restart_mid_pause_does_not_rearm_the_trigger(self, tmp_path, monkeypatch):
+        plugin, broker = _cycle_plugin(tmp_path, monkeypatch, permitted=True)
+        self._run_until_trigger(plugin, broker)
+        plugin.stop()
+
+        # Engine restart the same night. History for the last 3 days is the drawdown.
+        plugin, broker = _cycle_plugin(tmp_path, monkeypatch, permitted=True,
+                                       backfill=([-0.05, -0.05, -0.05], True))
+        assert plugin._reset_cooldown_remaining == 3 and _gld(plugin) == -100
+        d = _CYCLE_DAYS
+        for day in (d[4], d[5]):
+            _session(plugin, broker, day, "09:30", 91.0)
+            _session(plugin, broker, day, "15:45", 91.0)
+        _session(plugin, broker, d[6], "09:30", 91.0)
+        assert plugin._reset_cooldown_remaining == 0
+        # Pause over: this close must buy long, not open a second pause.
+        assert _session(plugin, broker, d[6], "15:45", 91.0)[0][4] == "BUY"

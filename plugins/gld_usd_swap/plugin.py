@@ -354,6 +354,9 @@ _CALENDAR_FETCH_TIMEOUT = 5.0
 
 _NY_TZ = ZoneInfo("America/New_York")
 
+# Symbols whose completed bars feed the regime (GLD through the meta SMAs).
+_REGIME_SYMBOLS = frozenset({"GLD", "UUP", "TLT", "RINF"})
+
 # Warm-up: replay this many trading sessions, found within this many
 # calendar days (a weekend plus a holiday run — e.g. Thanksgiving Thursday
 # and Friday — still leaves 2 sessions inside 10 days).
@@ -664,6 +667,12 @@ class GldUsdSwapPlugin(PluginBase):
         self._hwm_ts:              Optional[datetime] = None   # high-water-mark bar time
         self._open_fired_date:     Optional[object]   = None   # date the open decision ran
         self._close_fired_date:    Optional[object]   = None   # date the close decision ran
+
+        # --- one push per completed bar (see _accept_bar) ---
+        # symbol -> (bar time, latest close) of the bar still forming
+        self._forming_bars:        Dict[str, Tuple[datetime, float]] = {}
+        # symbol -> time of the newest bar already pushed into the signal state
+        self._committed_bar_ts:    Dict[str, datetime] = {}
 
         # IB's trading schedule for GLD, so an early close moves the MOC
         # decision instead of skipping it. Deliberately NOT persisted: a
@@ -1083,23 +1092,19 @@ class GldUsdSwapPlugin(PluginBase):
         merged.sort(key=lambda x: x[0])
 
         # --- replay in time order, capturing regime at each close bar ---
+        # Through the same _accept_bar as live bars, so the regime captured
+        # at a close bar sees exactly what the live decision would: every
+        # bar before it, none of its own. It also records which bars are
+        # already counted, so the subscription's backfill replay of these
+        # same bars is not pushed a second time.
         last_close_regime = REGIME_UNKNOWN
         for ts, group in groupby(merged, key=lambda x: x[0]):
             for _, symbol, close in group:
-                if symbol == "UUP":
-                    self._uup.push(close, self.vol_window, self.derivative_percentile,
-                                   self.fast_bars, self.slow_bars)
-                elif symbol == "TLT":
-                    self._tlt.push(close, self.vol_window, self.derivative_percentile,
-                                   self.fast_bars, self.slow_bars)
-                elif symbol == "RINF":
-                    self._rinf.push(close, self.vol_window, self.derivative_percentile,
-                                    self.fast_bars, self.slow_bars)
-                elif symbol == "GLD":
-                    self._push_gld_meta(close)
+                if symbol == "GLD":
                     self._gld_price = close
-
-            self._recompute_regime()
+                else:
+                    self._signal_states()[symbol].price = close
+                self._accept_bar(symbol, ts, close)
 
             if (self._is_close_bar(ts) and self._regime != REGIME_UNKNOWN):
                 last_close_regime = self._regime
@@ -1483,28 +1488,81 @@ class GldUsdSwapPlugin(PluginBase):
             self._check_pending_order_age()
             self._expire_stale_pending_orders()
 
+        # Prices track every update: they size orders and show in status.
         if symbol == "GLD":
             self._gld_price = close
-            self._push_gld_meta(close)
-            self._recompute_regime()
-            if ts and self._is_live_bar(ts, is_live):
-                self._handle_session_event(ts)
-        elif symbol == "UUP":
-            self._uup.push(close, self.vol_window, self.derivative_percentile,
-                           self.fast_bars, self.slow_bars)
-            self._recompute_regime()
-        elif symbol == "TLT":
-            self._tlt.push(close, self.vol_window, self.derivative_percentile,
-                           self.fast_bars, self.slow_bars)
-            self._recompute_regime()
-        elif symbol == "RINF":
-            self._rinf.push(close, self.vol_window, self.derivative_percentile,
-                            self.fast_bars, self.slow_bars)
-            self._recompute_regime()
         elif symbol == "GLL":
             # Fallback hedge instrument — just needs a current price to size
             # orders against; no signal role, nothing feeds the regime.
             self._gll_price = close
+        elif symbol in self._signal_states():
+            self._signal_states()[symbol].price = close
+
+        # The SMAs take one close per completed bar. A bar with no parseable
+        # time cannot be placed, so it updates the price above and no more.
+        if ts is not None and symbol in _REGIME_SYMBOLS:
+            self._accept_bar(symbol, ts, close)
+
+        if symbol == "GLD" and ts and self._is_live_bar(ts, is_live):
+            self._handle_session_event(ts)
+
+    def _signal_states(self) -> Dict[str, "_InstrumentState"]:
+        return {"UUP": self._uup, "TLT": self._tlt, "RINF": self._rinf}
+
+    def _accept_bar(self, symbol: str, ts: datetime, close: float) -> None:
+        """Route one delivered bar into the signal state, once per bar.
+
+        IB delivers the same bar many times: historicalDataUpdate re-sends
+        the forming bar every few seconds, and every resubscription (the
+        Gateway's nightly restart, a reconnect, resume) replays the day's
+        completed bars through historicalData. The SMAs are specified in
+        5-minute bars, so each of those deliveries pushed as its own "bar"
+        made fast_bars=5 / slow_bars=20 span roughly 25 s / 100 s of
+        quotes. UUP's midpoint seldom moves in 100 s, so at the 15:45
+        decision its fast and slow SMAs were identical on 35 of 35 live
+        closes (2026-09-24..11-24), the tie voted cash, and the plugin
+        never once held GLD intraday.
+
+        Now a bar is held as "forming" — its close updated by each
+        re-delivery — and pushed exactly once, when it is known complete:
+        when any symbol's bar with a later time arrives (time has passed
+        it; this is what completes the signal ETFs' 15:40 bars when GLD's
+        15:45 bar fires the close decision). Bars at or before the newest
+        one already pushed are replays and are dropped.
+        """
+        last = self._committed_bar_ts.get(symbol)
+        if last is not None and ts <= last:
+            return                                  # replay of a counted bar
+        forming = self._forming_bars.get(symbol)
+        if forming is not None and ts < forming[0]:
+            return                                  # older than what is forming
+        # Collect what this bar completes BEFORE it replaces its own symbol's
+        # forming bar, which is usually the one it completes.
+        done = sorted(
+            ((fts, sym, fclose)
+             for sym, (fts, fclose) in self._forming_bars.items() if fts < ts),
+            key=lambda x: x[0],
+        )
+        for fts, sym, fclose in done:
+            del self._forming_bars[sym]
+            self._push_completed_bar(sym, fts, fclose)
+        self._forming_bars[symbol] = (ts, close)
+        if done:
+            self._recompute_regime()
+
+    def _push_completed_bar(self, symbol: str, ts: datetime, close: float) -> None:
+        self._committed_bar_ts[symbol] = ts
+        if symbol == "GLD":
+            self._push_gld_meta(close)
+        elif symbol in self._signal_states():
+            state = self._signal_states()[symbol]
+            live_price = state.price
+            state.push(close, self.vol_window, self.derivative_percentile,
+                       self.fast_bars, self.slow_bars)
+            # push() sets price to the bar it pushed, which is now the bar
+            # BEFORE the one already quoting; keep the newer quote.
+            if live_price:
+                state.price = live_price
 
     def _is_live_bar(self, ts: datetime, is_live: bool) -> bool:
         """Gate session decisions to genuinely-new bars from the live callback.

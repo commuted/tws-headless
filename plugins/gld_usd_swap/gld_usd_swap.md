@@ -37,6 +37,9 @@ Three-factor signal computed from 5-min bars of UUP, TLT, and RINF:
 ```
 5-min live bars: GLD, UUP, TLT, RINF
                   ↓
+one push per COMPLETED bar (_accept_bar: re-sent forming-bar
+updates and resubscription replays are not separate bars)
+                  ↓
 StreamingTriangleTooth smoother per ETF
                   ↓
 fast/slow SMA → composite regime
