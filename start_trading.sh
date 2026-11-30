@@ -7,6 +7,9 @@
 #   ./start_trading.sh 4002         # Use IB Gateway paper port
 #   ./start_trading.sh 7497 immediate  # Actually place paper orders
 #   ./start_trading.sh 7497 dry_run /path/to/plugins  # Custom plugin directory
+#   ./start_trading.sh --port 4001 --mode immediate --live-confirmed  # flag form:
+#                                   # every flag goes to the engine unchanged
+#   ./start_trading.sh --help       # this text, then the engine's flags
 #
 # Supervision:
 #   The engine is restarted automatically with exponential backoff when it
@@ -50,6 +53,17 @@
 #
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# --help / -h: this header, then the engine's own flags. Handled before
+# anything else so it starts no engine, supervisor or inhibitor.
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    sed -n '3,/^[^#]/{/^#/!d; s/^# \{0,1\}//; p}' "${BASH_SOURCE[0]}"
+    echo
+    echo "Flag form: every option below is passed to the engine unchanged."
+    echo
+    (cd "$SCRIPT_DIR" && python3 -m ib.run_engine --help)
+    exit 0
+fi
 
 # Two calling conventions, because the positional one silently mangles flags.
 #
