@@ -346,16 +346,31 @@ def _bar_when(bar) -> str:
 # to no trading at all.
 _REGULAR_CLOSE = dt_time(16, 0)
 
-# Deliberately short. This runs on the live-bar callback thread, so the whole
-# timeout is time the strategy is not processing bars. The calendar only moves
-# the close decision on early-close days; missing it costs one half day a year,
-# while blocking the bar thread costs the session.
+# The startup fetch blocks start(), so it stays short; a failure there only
+# falls back to the 16:00 close until the daily refresh. That refresh runs on
+# its own thread (see _refresh_calendar) and blocks nothing, so it can wait.
 _CALENDAR_FETCH_TIMEOUT = 5.0
+_CALENDAR_BACKGROUND_TIMEOUT = 20.0
 
 _NY_TZ = ZoneInfo("America/New_York")
 
 # Symbols whose completed bars feed the regime (GLD through the meta SMAs).
 _REGIME_SYMBOLS = frozenset({"GLD", "UUP", "TLT", "RINF"})
+
+# Regular trading hours, ET, by bar START time. The SMAs are specified in RTH
+# 5-min bars, but the use_rth=1 keep-up-to-date stream does not keep to them.
+# Off-hours it delivers placeholder bars (volume -1, flat price): seen live at
+# 23:50-00:00 ET on 2026-11-25 and on Thanksgiving night. They went into the
+# signal state and the bar store, and the warm-up then counted Thanksgiving as
+# a session, so on 2026-11-30 it replayed Friday's half day and dropped
+# Wednesday. An early close just ends the bars sooner; it needs no change here.
+_RTH_START = dt_time(9, 30)
+_RTH_END   = dt_time(16, 0)
+
+
+def _in_rth(ts_et: datetime) -> bool:
+    """True when a bar starting at `ts_et` (New York time) is an RTH bar."""
+    return ts_et.weekday() < 5 and _RTH_START <= ts_et.time() < _RTH_END
 
 # Warm-up: replay this many trading sessions, found within this many
 # calendar days (a weekend plus a holiday run — e.g. Thanksgiving Thursday
@@ -369,13 +384,15 @@ def last_sessions(bars_by_symbol: Dict[str, list], n: int, anchor: str = "GLD") 
     Keep each symbol's bars from the last `n` New York session dates. The
     dates come from the anchor symbol when it has bars (every symbol is then
     cut to the same sessions), otherwise from all symbols together.
-    Unparseable bar dates are dropped.
+    Unparseable bar dates and bars outside regular trading hours are dropped,
+    so off-hours placeholder bars cannot invent a session (see _in_rth).
     """
     def day(b):
         try:
-            return parse_ib_bar_dt(str(b.date)).astimezone(_NY_TZ).date()
+            when = parse_ib_bar_dt(str(b.date)).astimezone(_NY_TZ)
         except (ValueError, TypeError, AttributeError):
             return None
+        return when.date() if _in_rth(when) else None
 
     dated = {s: [(day(b), b) for b in bars] for s, bars in bars_by_symbol.items()}
     source = dated.get(anchor) or [x for v in dated.values() for x in v]
@@ -1484,7 +1501,10 @@ class GldUsdSwapPlugin(PluginBase):
             # At most one fetch per calendar day, and it must happen before
             # any session decision: on an early close the decision bar is
             # 12:45, so learning about it at 15:45 is learning too late.
-            self._refresh_calendar()
+            # In the background: this is IB's reader thread (see
+            # _refresh_calendar). Even when the day's first live bar is
+            # 09:30, the earliest decision the schedule moves is 12:45.
+            self._refresh_calendar(background=True)
             self._check_pending_order_age()
             self._expire_stale_pending_orders()
 
@@ -1498,9 +1518,11 @@ class GldUsdSwapPlugin(PluginBase):
         elif symbol in self._signal_states():
             self._signal_states()[symbol].price = close
 
-        # The SMAs take one close per completed bar. A bar with no parseable
-        # time cannot be placed, so it updates the price above and no more.
-        if ts is not None and symbol in _REGIME_SYMBOLS:
+        # The SMAs take one close per completed RTH bar. A bar with no
+        # parseable time cannot be placed, and an off-hours bar is not part
+        # of the series the SMAs are specified in; both update the price
+        # above and no more.
+        if ts is not None and symbol in _REGIME_SYMBOLS and _in_rth(ts):
             self._accept_bar(symbol, ts, close)
 
         if symbol == "GLD" and ts and self._is_live_bar(ts, is_live):
@@ -1814,13 +1836,26 @@ class GldUsdSwapPlugin(PluginBase):
                         "(%d open order(s), %d fill(s) today)",
                         len(open_orders), len(fills))
 
-    def _refresh_calendar(self) -> None:
+    def _refresh_calendar(self, background: bool = False) -> None:
         """(Re)fetch GLD's trading schedule, at most once per calendar day.
 
-        A blocking reqContractDetails, so it is called at start and then at
-        most once a day from the bar path — never per bar. Failure is not
-        fatal: _session_close_et falls back to the regular 16:00 close, which
-        is what the fixed constants always assumed.
+        Called at start (blocking — start does not run on IB's reader thread)
+        and then once a day from the bar path with background=True.
+
+        THE BAR-PATH FETCH MUST NOT BLOCK. _on_bar runs on IB's reader
+        thread, which is also the thread that delivers contractDetailsEnd.
+        Waiting there for the reply guarantees it cannot arrive: every daily
+        refresh from 2026-09-21 to 11-29 timed out (36 of 36), only the
+        startup fetch ever succeeded, and the schedule loaded at the last
+        restart did not reach far enough ahead. On the 2026-11-27 13:00 early
+        close the plugin sold at the open, waited for a 15:45 bar that never
+        came, and sat flat through the weekend. The daily fetch now runs on
+        its own thread and swaps the calendar in when IB answers.
+
+        Failure is not fatal: _session_close_et falls back to the regular
+        16:00 close. But a day the schedule does not cover is a day an early
+        close would be missed, so that case raises an alert instead of a
+        log line nobody reads.
         """
         today = self._now_ny().date()
         # Latch on the ATTEMPT, not on success. Latching only on success means
@@ -1838,20 +1873,26 @@ class GldUsdSwapPlugin(PluginBase):
             return
         self._calendar_day = today
 
+        if background:
+            threading.Thread(target=self._fetch_calendar,
+                             args=(today, _CALENDAR_BACKGROUND_TIMEOUT),
+                             name=f"{self.name}-calendar", daemon=True).start()
+        else:
+            self._fetch_calendar(today, _CALENDAR_FETCH_TIMEOUT)
+
+    def _fetch_calendar(self, today, timeout: float) -> None:
+        """Fetch the schedule and install it; see _refresh_calendar."""
         try:
             cal = fetch_market_calendar(
-                self.portfolio, ContractBuilder.etf("GLD"),
-                timeout=_CALENDAR_FETCH_TIMEOUT)
+                self.portfolio, ContractBuilder.etf("GLD"), timeout=timeout)
         except Exception as exc:
-            logger.warning(f"Trading calendar fetch failed ({exc}) — assuming "
-                           f"a regular {_REGULAR_CLOSE:%H:%M} close for today")
-            return
+            logger.warning(f"Trading calendar fetch failed: {exc}")
+            cal = None
         if cal is None:
-            logger.warning("Trading calendar unavailable — assuming a regular "
-                           f"{_REGULAR_CLOSE:%H:%M} close for today. The close "
-                           "decision stays at the fixed bar; an early close "
-                           "today would be missed.")
+            self._calendar_unavailable(today)
             return
+        # One assignment, so the bar thread sees the old calendar or the new
+        # one, never a mix.
         self._calendar = cal
         close = self._session_close_et(today)
         h, m = self._close_decision_hm(today)
@@ -1864,6 +1905,29 @@ class GldUsdSwapPlugin(PluginBase):
         else:
             logger.info(f"Trading calendar loaded: close {close:%H:%M} ET, "
                         f"decision bar {h:02d}:{m:02d}")
+
+    def _calendar_unavailable(self, today) -> None:
+        """The fetch failed. IB's schedule runs several days ahead, so the
+        calendar from an earlier fetch may still cover today; only a weekday
+        it does not cover is one where an early close would be missed."""
+        cal = self._calendar
+        try:
+            covered = cal is not None and cal.sessions(rth=True).covers(
+                datetime.combine(today, dt_time(12, 0)))
+        except Exception:                                   # pragma: no cover
+            covered = False
+        if covered:
+            logger.warning("Trading calendar fetch failed — using the schedule "
+                           "from an earlier fetch, which covers today")
+            return
+        msg = (f"Trading calendar unavailable for {today} — assuming a regular "
+               f"{_REGULAR_CLOSE:%H:%M} close. If today closes early, the close "
+               f"decision (MOC re-buy) will not run and the plugin stays flat "
+               f"overnight.")
+        if today.weekday() < 5:
+            self._alert("calendar_unavailable", msg)
+        else:
+            logger.warning(msg)
 
     def _session_close_et(self, day) -> dt_time:
         """Exchange close for `day`, from IB's schedule; _REGULAR_CLOSE if unknown."""

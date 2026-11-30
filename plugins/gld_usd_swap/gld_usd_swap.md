@@ -38,7 +38,9 @@ Three-factor signal computed from 5-min bars of UUP, TLT, and RINF:
 5-min live bars: GLD, UUP, TLT, RINF
                   ↓
 one push per COMPLETED bar (_accept_bar: re-sent forming-bar
-updates and resubscription replays are not separate bars)
+updates and resubscription replays are not separate bars;
+bars outside 09:30-16:00 ET, e.g. IB's off-hours volume -1
+placeholders, are not bars at all)
                   ↓
 StreamingTriangleTooth smoother per ETF
                   ↓

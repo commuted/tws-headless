@@ -2087,3 +2087,175 @@ class TestResetCadencePauseCycle:
         assert plugin._reset_cooldown_remaining == 0
         # Pause over: this close must buy long, not open a second pause.
         assert _session(plugin, broker, d[6], "15:45", 91.0)[0][4] == "BUY"
+
+
+# ---------------------------------------------------------------------------
+# Trading calendar — the daily refresh must not wait on IB's reader thread
+# ---------------------------------------------------------------------------
+
+_NY = ZoneInfo("America/New_York")
+
+# Thanksgiving week 2026: the Friday closes at 13:00.
+_BLACK_FRIDAY_HOURS = (
+    "20261127:0930-20261127:1300;"
+    "20261128:CLOSED;"
+    "20261129:CLOSED;"
+    "20261130:0930-20261130:1600"
+)
+
+
+def _gld_details(hours=_BLACK_FRIDAY_HOURS):
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        tradingHours=hours, liquidHours=hours, timeZoneId="US/Eastern",
+        contract=SimpleNamespace(symbol="GLD", exchange="ARCA",
+                                 secType="STK", conId=51529211))
+
+
+class _ReaderThreadPortfolio:
+    """IB's reader thread both calls _on_bar and delivers contractDetailsEnd,
+    so a request made inside _on_bar can only be answered after _on_bar
+    returns. Replies queue here until the test, playing the reader thread,
+    calls deliver()."""
+
+    def __init__(self):
+        self.pending = []
+
+    def request_contract_details(self, contract, on_details=None, on_end=None):
+        self.pending.append(on_end)
+        return 1
+
+    def deliver(self, timeout=2.0):
+        import time as _time
+        deadline = _time.monotonic() + timeout
+        while not self.pending and _time.monotonic() < deadline:
+            _time.sleep(0.01)
+        while self.pending:
+            self.pending.pop(0)([_gld_details()])
+
+
+def _wait_for(cond, timeout=2.0):
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    while not cond() and _time.monotonic() < deadline:
+        _time.sleep(0.01)
+    return cond()
+
+
+class TestCalendarRefresh:
+    """Every daily refresh from 2026-09-21 to 11-29 timed out (36 of 36):
+    it blocked IB's reader thread waiting for a reply only that thread could
+    deliver. On the 11-27 13:00 early close the 12:45 decision never ran and
+    the plugin sat flat through the weekend."""
+
+    def _plugin(self, tmp_path, monkeypatch, now, portfolio=None):
+        plugin = _make_plugin(tmp_path)
+        plugin.portfolio = portfolio if portfolio is not None else Mock()
+        plugin._now_ny = lambda: now
+        alerts = []
+        plugin._alert = lambda kind, msg, **kw: alerts.append((kind, msg))
+        return plugin, alerts
+
+    def test_bar_path_refresh_returns_before_ib_answers(self, tmp_path, monkeypatch):
+        import time as _time
+        from datetime import date
+        pf = _ReaderThreadPortfolio()
+        plugin, alerts = self._plugin(
+            tmp_path, monkeypatch, datetime(2026, 11, 27, 0, 0, 5, tzinfo=_NY), pf)
+
+        t0 = _time.monotonic()
+        plugin._on_bar("UUP", _bar_at("09:30", 29.6, day="20261127"), is_live=True)
+        assert _time.monotonic() - t0 < 1.0     # did not wait for the reply
+
+        pf.deliver()                            # the reader thread is free again
+        assert _wait_for(lambda: plugin._calendar is not None)
+        assert plugin._close_decision_hm(date(2026, 11, 27)) == (12, 45)
+        assert plugin._is_close_bar(datetime(2026, 11, 27, 12, 45, tzinfo=_NY))
+        assert not plugin._is_close_bar(datetime(2026, 11, 27, 15, 45, tzinfo=_NY))
+        assert alerts == []
+
+    def test_refresh_runs_once_per_day(self, tmp_path, monkeypatch):
+        pf = _ReaderThreadPortfolio()
+        plugin, _ = self._plugin(
+            tmp_path, monkeypatch, datetime(2026, 11, 27, 9, 30, tzinfo=_NY), pf)
+        for hhmm in ("09:30", "09:35", "09:40"):
+            plugin._on_bar("UUP", _bar_at(hhmm, 29.6, day="20261127"), is_live=True)
+        pf.deliver()
+        assert _wait_for(lambda: plugin._calendar is not None)
+        assert pf.pending == []
+
+    def test_unavailable_on_an_uncovered_weekday_alerts(self, tmp_path, monkeypatch):
+        import plugins.gld_usd_swap.plugin as mod
+        monkeypatch.setattr(mod, "fetch_market_calendar", lambda *a, **k: None)
+        plugin, alerts = self._plugin(
+            tmp_path, monkeypatch, datetime(2026, 11, 27, 0, 0, 5, tzinfo=_NY))
+        plugin._refresh_calendar()
+        assert [k for k, _ in alerts] == ["calendar_unavailable"]
+
+    def test_unavailable_but_earlier_schedule_covers_today_is_quiet(
+            self, tmp_path, monkeypatch):
+        from datetime import date
+        import plugins.gld_usd_swap.plugin as mod
+        from ib.market_calendar import MarketCalendar
+        monkeypatch.setattr(mod, "fetch_market_calendar", lambda *a, **k: None)
+        plugin, alerts = self._plugin(
+            tmp_path, monkeypatch, datetime(2026, 11, 27, 0, 0, 5, tzinfo=_NY))
+        plugin._calendar = MarketCalendar.from_contract_details(_gld_details())
+        plugin._refresh_calendar()
+        assert alerts == []
+        assert plugin._close_decision_hm(date(2026, 11, 27)) == (12, 45)
+
+    def test_unavailable_on_a_weekend_does_not_alert(self, tmp_path, monkeypatch):
+        import plugins.gld_usd_swap.plugin as mod
+        monkeypatch.setattr(mod, "fetch_market_calendar", lambda *a, **k: None)
+        plugin, alerts = self._plugin(
+            tmp_path, monkeypatch, datetime(2026, 11, 28, 0, 0, 5, tzinfo=_NY))
+        plugin._refresh_calendar()
+        assert alerts == []
+
+
+# ---------------------------------------------------------------------------
+# RTH bars only — off-hours placeholder bars are not bars
+# ---------------------------------------------------------------------------
+
+def _placeholder(day, hhmm, close):
+    """IB's off-hours keep-up-to-date bar: flat, volume -1."""
+    return Mock(date=f"{day} {hhmm}:00 US/Eastern", close=close, open=close,
+                volume=-1)
+
+
+class TestRthBarsOnly:
+    """Live on 2026-11-30 the warm-up replayed only Friday's half day: GLD
+    placeholder bars stamped 23:50 ET on Thanksgiving made Thursday look like
+    a session, so Wednesday was dropped and the GLD meta SMA never filled."""
+
+    def test_placeholders_do_not_make_a_session(self):
+        from plugins.gld_usd_swap.plugin import last_sessions
+        gld = (_make_day_bars("GLD", "20261124", 1, 1)
+               + _make_day_bars("GLD", "20261125", 1, 1)
+               + [_placeholder("20261125", h, 1) for h in ("23:50", "23:55")]
+               + [_placeholder("20261126", h, 1) for h in ("23:50", "23:55")]
+               + _make_day_bars("GLD", "20261127", 1, 1, n_bars=42))
+        uup = (_make_day_bars("UUP", "20261124", 1, 1)
+               + _make_day_bars("UUP", "20261125", 1, 1)
+               + _make_day_bars("UUP", "20261127", 1, 1, n_bars=42))
+        out = last_sessions({"GLD": gld, "UUP": uup}, 2, anchor="GLD")
+        assert len(out["GLD"]) == 76 + 42
+        assert len(out["UUP"]) == 76 + 42
+        assert {b.date[:8] for b in out["UUP"]} == {"20261125", "20261127"}
+        assert all(not isinstance(b.volume, int) or b.volume >= 0
+                   for b in out["GLD"])
+
+    def test_off_hours_live_bar_neither_pushes_nor_completes(self, tmp_path):
+        plugin = _make_plugin(tmp_path)
+        for hhmm, c in (("15:50", 29.60), ("15:55", 29.61)):
+            plugin._on_bar("UUP", _bar_at(hhmm, c, day="20261125"), is_live=True)
+        assert list(plugin._uup.closes) == [29.60]       # 15:55 still forming
+
+        plugin._on_bar("UUP", _placeholder("20261125", "23:50", 29.70), is_live=True)
+        plugin._on_bar("GLD", _placeholder("20261125", "23:50", 327.0), is_live=True)
+        assert list(plugin._uup.closes) == [29.60]       # nothing completed
+        assert len(plugin._gld_meta_closes) == 0         # placeholder not pushed
+
+        plugin._on_bar("UUP", _bar_at("09:30", 29.65, day="20261127"), is_live=True)
+        assert list(plugin._uup.closes) == [29.60, 29.61]  # next RTH bar completes it
