@@ -15,6 +15,9 @@ from plugins.watchdog.plugin import WatchdogPlugin, _NY
 def _make_plugin(tmp_path, **kwargs):
     plugin = WatchdogPlugin(base_path=tmp_path / "watchdog", **kwargs)
     plugin.rth_only = False   # tests must not depend on the wall clock
+    # Nor on IB: with a Mock portfolio a calendar fetch would never be
+    # answered. TestExchangeCalendar turns it back on explicitly.
+    plugin.calendar_symbol = ""
     return plugin
 
 
@@ -754,3 +757,152 @@ class TestSessionAndBlackoutWindows:
         executive.aggregate_trading_windows.side_effect = RuntimeError("boom")
         plugin.set_executive(executive)
         assert plugin._in_declared_session(self._at(10, 0)) is True
+
+
+# ---------------------------------------------------------------------------
+# Exchange calendar (holidays and early closes)
+# ---------------------------------------------------------------------------
+
+# IB liquidHours for a US ETF over Christmas 2026: 12-24 closes at 13:00,
+# 12-25 is a holiday, the weekend is closed, and 12-28 is a regular day.
+_XMAS_HOURS = (
+    "20261223:0930-20261223:1600;20261224:0930-20261224:1300;"
+    "20261225:CLOSED;20261226:CLOSED;20261227:CLOSED;"
+    "20261228:0930-20261228:1600"
+)
+
+
+def _contract_details(hours=_XMAS_HOURS):
+    contract = Mock(symbol="SPY", exchange="SMART", secType="STK", conId=756733)
+    return Mock(contract=contract, timeZoneId="US/Eastern",
+                tradingHours=hours, liquidHours=hours)
+
+
+class _CalendarPortfolio:
+    """Answers reqContractDetails synchronously, counting requests."""
+
+    connected = True
+
+    def __init__(self, details):
+        self.details = details
+        self.requests = 0
+
+    def request_contract_details(self, contract, on_end):
+        self.requests += 1
+        on_end(self.details)
+
+    def keep_up_to_date_feeds(self):
+        return []
+
+
+def _wait_for_fetch(plugin, timeout=5.0):
+    deadline = time.time() + timeout
+    while plugin._calendar_fetching.is_set() and time.time() < deadline:
+        time.sleep(0.01)
+    assert not plugin._calendar_fetching.is_set()
+
+
+def _calendar_plugin(tmp_path, details=None):
+    plugin = _make_plugin(tmp_path)
+    plugin.calendar_symbol = "SPY"
+    plugin.portfolio = _CalendarPortfolio(
+        [_contract_details()] if details is None else details)
+    plugin._maybe_refresh_calendar(datetime(2026, 12, 24, 8, 0, tzinfo=_NY))
+    _wait_for_fetch(plugin)
+    return plugin
+
+
+def _et(y, mo, d, h, mi):
+    return datetime(y, mo, d, h, mi, tzinfo=_NY)
+
+
+class TestExchangeCalendar:
+    """Observed live 2026-12-24/25: with a fixed 09:30-16:00 weekday window
+    the watchdog alerted stale_feed and resubscribed every 15 min from 13:10
+    on the early-close day and all day on Christmas."""
+
+    def test_early_close_is_shut_after_1300(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path)
+        assert plugin._in_rth(_et(2026, 12, 24, 12, 30)) is True
+        assert plugin._in_rth(_et(2026, 12, 24, 13, 10)) is False
+        assert plugin._in_rth(_et(2026, 12, 24, 15, 0)) is False
+
+    def test_holiday_is_shut_all_day(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path)
+        assert plugin._in_rth(_et(2026, 12, 25, 12, 0)) is False
+
+    def test_regular_day_unchanged(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path)
+        assert plugin._in_rth(_et(2026, 12, 28, 9, 29)) is False
+        assert plugin._in_rth(_et(2026, 12, 28, 12, 0)) is True
+        assert plugin._in_rth(_et(2026, 12, 28, 16, 0)) is False
+
+    def test_uncovered_date_falls_back_to_weekday_window(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path)
+        assert plugin._in_rth(_et(2027, 2, 3, 12, 0)) is True      # Wednesday
+        assert plugin._in_rth(_et(2027, 2, 6, 12, 0)) is False     # Saturday
+
+    def test_no_preopen_refresh_on_a_holiday(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path)
+        ex = Mock()
+        ex.aggregate_trading_windows.return_value = [(dt_time(9, 15), dt_time(16, 0))]
+        ex.request_feed_resubscription.return_value = ["gld_usd_swap"]
+        plugin.set_executive(ex)
+        assert plugin._maybe_preopen_refresh(_et(2026, 12, 25, 9, 5)) is None
+        ex.request_feed_resubscription.assert_not_called()
+        assert plugin._maybe_preopen_refresh(_et(2026, 12, 28, 9, 5)) is not None
+
+    def test_holiday_is_not_a_declared_session(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path)
+        assert plugin._in_declared_session(_et(2026, 12, 25, 12, 0)) is False
+        assert plugin._in_declared_session(_et(2026, 12, 28, 12, 0)) is True
+
+    def test_fetched_once_per_day(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path)
+        assert plugin._calendar_day.isoformat() == "2026-12-24"
+        plugin._maybe_refresh_calendar(_et(2026, 12, 24, 14, 0))
+        _wait_for_fetch(plugin)
+        assert plugin.portfolio.requests == 1
+
+    def test_failed_fetch_falls_back_and_waits_to_retry(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path, details=[])
+        assert plugin._calendar is None
+        assert plugin._in_rth(_et(2026, 12, 25, 12, 0)) is True   # fallback
+        plugin._maybe_refresh_calendar(_et(2026, 12, 24, 8, 1))
+        _wait_for_fetch(plugin)
+        assert plugin.portfolio.requests == 1                     # no hammering
+
+    def test_failed_refetch_keeps_earlier_schedule(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path)
+        plugin.portfolio.details = []
+        plugin._calendar_attempt = 0.0
+        plugin._maybe_refresh_calendar(_et(2026, 12, 25, 8, 0))
+        _wait_for_fetch(plugin)
+        assert plugin.portfolio.requests == 2
+        assert plugin._in_rth(_et(2026, 12, 25, 12, 0)) is False
+
+    def test_not_fetched_while_disconnected_or_disabled(self, tmp_path):
+        plugin = _make_plugin(tmp_path)
+        port = _CalendarPortfolio([_contract_details()])
+        port.connected = False
+        plugin.portfolio = port
+        plugin.calendar_symbol = "SPY"
+        plugin._maybe_refresh_calendar(_et(2026, 12, 24, 8, 0))
+        port.connected = True
+        plugin.calendar_symbol = ""
+        plugin._maybe_refresh_calendar(_et(2026, 12, 24, 8, 0))
+        assert port.requests == 0
+
+    def test_setting_symbol_drops_loaded_schedule(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path)
+        out = plugin.handle_request("set_parameter",
+                                    {"key": "calendar_symbol", "value": "qqq"})
+        assert out["success"]
+        assert plugin.calendar_symbol == "QQQ"
+        assert plugin._calendar is None and plugin._calendar_day is None
+
+    def test_status_reports_calendar(self, tmp_path):
+        plugin = _calendar_plugin(tmp_path)
+        cal = plugin.handle_request("get_status", {})["data"]["calendar"]
+        assert cal["symbol"] == "SPY"
+        assert cal["loaded_for"] == "2026-12-24"

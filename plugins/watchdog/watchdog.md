@@ -34,8 +34,12 @@ frozen signal inputs.
 Each condition alerts **once** until it recovers (staleness/stuck dedupe),
 so a persistent fault doesn't flood the sink.
 
-RTH is America/New_York, weekdays 09:30–16:00. Market holidays are not
-modeled — a staleness alert on a holiday is a tolerable false positive.
+RTH comes from the exchange's own schedule. Once per ET day the watchdog
+fetches IB's trading hours for `calendar_symbol` (SPY by default) in the
+background, so holidays and early closes count as market shut: no staleness
+alerts, no remediation, and no pre-open refresh on a holiday. Until a schedule
+has loaded, or on a date it doesn't cover, it falls back to weekdays
+09:30–16:00 ET. `get_status` shows what it is using under `calendar`.
 Set `rth_only: false` to check around the clock.
 
 ## Alert egress
@@ -87,6 +91,7 @@ Known `kind` values: `stale_feed`, `stuck_order`, `reconciliation_drift`
 | `order_stuck_seconds` | 1800 | Unresolved-order threshold (min 60) |
 | `reconcile_interval_seconds` | 3600 | Holdings/account drift check interval (min 300) |
 | `rth_only` | true | Only check feed staleness during NY regular trading hours |
+| `calendar_symbol` | "SPY" | Symbol whose IB schedule defines trading hours, holidays and early closes; "" = fixed weekdays 09:30–16:00 |
 | `webhook_url` | "" | POST each alert as JSON; empty = file sink only |
 | `auto_remediate_stale_feeds` | true | On stale feeds, ask plugins to re-create subscriptions |
 | `remediation_cooldown_seconds` | 900 | Minimum gap between resubscription nudges (min 60) |
@@ -117,7 +122,5 @@ and on stop/freeze).
 - **Engine death** — a dead process can't self-report. Pair the file sink
   with an external liveness check (cron that alerts if `alerts.jsonl`'s
   parent log stream goes quiet, systemd watchdog, or a heartbeat ping).
-- **Market holidays** — staleness checks assume every NY weekday is a
-  trading day.
 - **Strategy-level wrongness** — it detects operational anomalies (dead
   feeds, stuck orders, ledger drift), not bad trading decisions.

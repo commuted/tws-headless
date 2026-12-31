@@ -38,10 +38,14 @@ reconnected alerts, and any plugin's published alerts):
     monitor thread, so delivery lags up to check_interval_seconds; failures
     are logged and dropped, never retried into a pile-up).
 
-RTH awareness uses America/New_York wall clock, weekdays 09:30–16:00.
-Market holidays are not modeled: a staleness alert on a holiday is a
-tolerable false positive (set rth_only=false to check around the clock,
-or ignore holiday alerts).
+RTH awareness comes from the exchange's own schedule: once per ET day the
+monitor thread fetches the trading calendar for calendar_symbol (default
+SPY; every feed the engine watches is a US-listed ETF on the same hours) via
+ib.market_calendar, so holidays and early closes (13:00 on the day before
+Christmas or after Thanksgiving) count as "market shut". Until a schedule is
+loaded, or for a date it does not cover, the check falls back to weekdays
+09:30–16:00 ET. Set rth_only=false to check around the clock, or
+calendar_symbol="" to use only the fixed weekday window.
 """
 
 import json
@@ -55,6 +59,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+from ib.contract_builder import ContractBuilder
+from ib.market_calendar import MarketState, fetch_market_calendar
 from plugins.base import PluginBase, TradeSignal
 
 logger = logging.getLogger(__name__)
@@ -63,6 +69,13 @@ _NY = ZoneInfo("America/New_York")
 
 _RTH_START = (9, 30)
 _RTH_END   = (16, 0)
+
+# Exchange calendar fetch. It runs on its own thread, so neither the monitor
+# loop nor a check_now request ever waits on IB. A failed fetch is retried
+# after _CALENDAR_RETRY_SECONDS rather than every cycle: IB's nightly reset
+# (~00:00-00:15 ET) drops the sec-def farm, and hammering it then is useless.
+_CALENDAR_FETCH_TIMEOUT = 20.0
+_CALENDAR_RETRY_SECONDS = 1800.0
 
 # Fallback used only when no loaded plugin answers PluginExecutive
 # .aggregate_trading_windows() (i.e. nothing declares an opinion via
@@ -103,6 +116,12 @@ class WatchdogPlugin(PluginBase):
         self.order_stuck_seconds:        float = 1800.0   # 30 min unresolved
         self.reconcile_interval_seconds: float = 3600.0   # hourly drift check
         self.rth_only:                   bool  = True
+        # Symbol whose IB trading schedule defines "market open" for the
+        # watchdog (holidays, early closes). "" = fixed weekday 09:30-16:00.
+        # Observed live 2026-12-24/25: without it the watchdog alerted and
+        # resubscribed every 15 min after the 13:00 early close and all day
+        # on Christmas.
+        self.calendar_symbol:            str   = "SPY"
         self.webhook_url:                str   = ""       # "" = file sink only
         # Stale-feed auto-remediation: when feeds stay stale, ask the
         # executive to have plugins re-create their live-bar subscriptions
@@ -191,6 +210,12 @@ class WatchdogPlugin(PluginBase):
         self._last_reconnect: float = 0.0
         self._reconnects: int = 0
 
+        # --- exchange calendar (see _maybe_refresh_calendar) ---
+        self._calendar = None                          # MarketCalendar
+        self._calendar_day = None                      # ET date of last good fetch
+        self._calendar_attempt: float = 0.0            # epoch of last attempt
+        self._calendar_fetching = threading.Event()    # set while a fetch runs
+
         # --- counters (diagnostics) ---
         self._checks_run:     int = 0
         self._alerts_raised:  int = 0   # alerts this plugin raised
@@ -217,6 +242,7 @@ class WatchdogPlugin(PluginBase):
             self.order_stuck_seconds        = saved.get("order_stuck_seconds",        self.order_stuck_seconds)
             self.reconcile_interval_seconds = saved.get("reconcile_interval_seconds", self.reconcile_interval_seconds)
             self.rth_only                   = saved.get("rth_only",                   self.rth_only)
+            self.calendar_symbol            = saved.get("calendar_symbol",            self.calendar_symbol)
             self.webhook_url                = saved.get("webhook_url",                self.webhook_url)
             self.auto_remediate_stale_feeds  = saved.get("auto_remediate_stale_feeds",  self.auto_remediate_stale_feeds)
             self.preopen_refresh_enabled      = saved.get("preopen_refresh_enabled",      self.preopen_refresh_enabled)
@@ -275,6 +301,7 @@ class WatchdogPlugin(PluginBase):
             "order_stuck_seconds":        self.order_stuck_seconds,
             "reconcile_interval_seconds": self.reconcile_interval_seconds,
             "rth_only":                   self.rth_only,
+            "calendar_symbol":            self.calendar_symbol,
             "webhook_url":                self.webhook_url,
             "auto_remediate_stale_feeds":  self.auto_remediate_stale_feeds,
             "remediation_cooldown_seconds": self.remediation_cooldown_seconds,
@@ -329,6 +356,7 @@ class WatchdogPlugin(PluginBase):
         """Run all checks once. Returns a summary (also used by check_now)."""
         self._checks_run += 1
         self._last_check_at = datetime.now(timezone.utc).isoformat()
+        self._maybe_refresh_calendar()
         summary = {
             "stale_feeds":   self._check_feed_staleness(),
             "stuck_orders":  self._check_stuck_orders(),
@@ -371,6 +399,8 @@ class WatchdogPlugin(PluginBase):
         now = now or datetime.now(_NY)
         if now.weekday() >= 5:
             return None
+        if self._is_trading_day(now.date()) is False:
+            return None   # exchange holiday: nothing opens to be warm for
         start = self._session_start(now)
         if start is None:
             return None
@@ -567,6 +597,8 @@ class WatchdogPlugin(PluginBase):
         loaded plugin's declared PluginBase.trading_hours(), or inside the
         plain regular-hours fallback if no plugin expresses an opinion."""
         now = now or datetime.now(_NY)
+        if self._is_trading_day(now.date()) is False:
+            return False  # exchange holiday: no plugin window is live
         windows = None
         if self._executive:
             try:
@@ -704,13 +736,109 @@ class WatchdogPlugin(PluginBase):
             return []
 
     def _in_rth(self, now: Optional[datetime] = None) -> bool:
-        """US equity regular trading hours (America/New_York), weekdays.
-        Market holidays are not modeled (rare false positives)."""
+        """US equity regular trading hours (America/New_York).
+
+        Answered from the exchange calendar when one is loaded and covers
+        `now` (so holidays and early closes are shut); otherwise weekdays
+        09:30-16:00."""
         now = now or datetime.now(_NY)
+        state = self._calendar_state(now)
+        if state is not None:
+            return state is MarketState.OPEN
         if now.weekday() >= 5:
             return False
         minutes = now.hour * 60 + now.minute
         return (_RTH_START[0] * 60 + _RTH_START[1]) <= minutes < (_RTH_END[0] * 60 + _RTH_END[1])
+
+    # =========================================================================
+    # EXCHANGE CALENDAR
+    # =========================================================================
+
+    def _maybe_refresh_calendar(self, now: Optional[datetime] = None) -> None:
+        """Start a background fetch of the exchange schedule, at most once
+        per ET day (plus a retry every _CALENDAR_RETRY_SECONDS after a
+        failure). A failed fetch keeps the previous schedule: IB's runs about
+        a month ahead, so yesterday's still covers today."""
+        if not self.calendar_symbol or not self.portfolio:
+            return
+        if not hasattr(self.portfolio, "request_contract_details"):
+            return
+        if not getattr(self.portfolio, "connected", False):
+            return
+        now = now or datetime.now(_NY)
+        today = now.date()
+        if self._calendar_day == today or self._calendar_fetching.is_set():
+            return
+        if time.time() - self._calendar_attempt < _CALENDAR_RETRY_SECONDS:
+            return
+        self._calendar_attempt = time.time()
+        self._calendar_fetching.set()
+        threading.Thread(target=self._fetch_calendar, args=(today,),
+                         name="watchdog-calendar", daemon=True).start()
+
+    def _fetch_calendar(self, today) -> None:
+        try:
+            self._install_calendar(today, self.calendar_symbol)
+        finally:
+            self._calendar_fetching.clear()
+
+    def _install_calendar(self, today, symbol: str) -> None:
+        try:
+            cal = fetch_market_calendar(self.portfolio, ContractBuilder.etf(symbol),
+                                        timeout=_CALENDAR_FETCH_TIMEOUT)
+        except Exception as e:
+            logger.warning(f"Watchdog: exchange calendar fetch failed: {e}")
+            cal = None
+        if cal is None:
+            logger.warning(
+                f"Watchdog: no exchange calendar for {symbol} — "
+                + ("keeping the earlier schedule" if self._calendar is not None
+                   else "using weekdays 09:30-16:00 ET")
+                + f"; retrying in {_CALENDAR_RETRY_SECONDS / 60:.0f} min")
+            return
+        if symbol != self.calendar_symbol:
+            return                    # calendar_symbol changed mid-fetch
+        self._calendar = cal          # one assignment: readers see old or new
+        self._calendar_day = today
+        logger.info(f"Watchdog: exchange calendar loaded ({symbol}): "
+                    f"today {self._describe_day(today)}")
+
+    def _calendar_state(self, now: datetime) -> Optional[MarketState]:
+        """OPEN / CLOSED / HOLIDAY at `now`, or None when no loaded schedule
+        covers it (callers then fall back to the fixed weekday window)."""
+        cal = self._calendar
+        if cal is None or not self.calendar_symbol:
+            return None
+        try:
+            state = cal.state_at(now, rth=True)
+        except Exception as e:                                 # pragma: no cover
+            logger.debug(f"Watchdog: calendar lookup failed: {e}")
+            return None
+        return None if state is MarketState.UNKNOWN else state
+
+    def _is_trading_day(self, day) -> Optional[bool]:
+        """True/False from the loaded schedule; None if it doesn't cover `day`."""
+        cal = self._calendar
+        if cal is None or not self.calendar_symbol:
+            return None
+        try:
+            sessions = cal.sessions(rth=True)
+            if not sessions.covers(datetime.combine(day, dt_time(12, 0))):
+                return None
+            return bool(sessions.sessions_on(day))
+        except Exception as e:                                 # pragma: no cover
+            logger.debug(f"Watchdog: calendar lookup failed: {e}")
+            return None
+
+    def _describe_day(self, day) -> str:
+        trading = self._is_trading_day(day)
+        if trading is None:
+            return "not covered (weekday 09:30-16:00 fallback)"
+        if not trading:
+            return "closed"
+        sessions = self._calendar.sessions(rth=True).sessions_on(day)
+        return ", ".join(f"{s.start.astimezone(_NY):%H:%M}-"
+                         f"{s.end.astimezone(_NY):%H:%M} ET" for s in sessions)
 
     # =========================================================================
     # ALERT RAISING + SINK
@@ -809,6 +937,12 @@ class WatchdogPlugin(PluginBase):
                     "stale_feeds_active":  sorted(self._stale_alerted),
                     "stuck_orders_active": sorted(self._stuck_alerted),
                     "in_rth":          self._in_rth(),
+                    "calendar": {
+                        "symbol":     self.calendar_symbol or None,
+                        "loaded_for": (self._calendar_day.isoformat()
+                                       if self._calendar_day else None),
+                        "today":      self._describe_day(datetime.now(_NY).date()),
+                    },
                     "remediations":    self._remediations,
                     "last_remediation": self._last_remediation or None,
                     # The feeds actually registered — an empty list during
@@ -834,6 +968,7 @@ class WatchdogPlugin(PluginBase):
                     "order_stuck_seconds":        self.order_stuck_seconds,
                     "reconcile_interval_seconds": self.reconcile_interval_seconds,
                     "rth_only":                   self.rth_only,
+                    "calendar_symbol":            self.calendar_symbol,
                     "webhook_url":                self.webhook_url,
                     "auto_remediate_stale_feeds":  self.auto_remediate_stale_feeds,
                     "remediation_cooldown_seconds": self.remediation_cooldown_seconds,
@@ -887,6 +1022,12 @@ class WatchdogPlugin(PluginBase):
             elif key == "rth_only":
                 self.rth_only = bool(value) if not isinstance(value, str) \
                     else value.strip().lower() in ("1", "true", "yes", "on")
+            elif key == "calendar_symbol":
+                self.calendar_symbol = str(value).strip().upper()
+                # Drop the old schedule so the next check fetches this one.
+                self._calendar = None
+                self._calendar_day = None
+                self._calendar_attempt = 0.0
             elif key == "auto_remediate_stale_feeds":
                 self.auto_remediate_stale_feeds = bool(value) if not isinstance(value, str) \
                     else value.strip().lower() in ("1", "true", "yes", "on")
@@ -949,5 +1090,6 @@ class WatchdogPlugin(PluginBase):
             "  plugin request watchdog set_parameter '{\"key\": \"reconcile_interval_seconds\", \"value\": 3600}'\n"
             "  plugin request watchdog set_parameter '{\"key\": \"check_interval_seconds\",     \"value\": 60}'\n"
             "  plugin request watchdog set_parameter '{\"key\": \"rth_only\",                   \"value\": true}'\n"
+            "  plugin request watchdog set_parameter '{\"key\": \"calendar_symbol\",            \"value\": \"SPY\"}'\n"
             "  plugin request watchdog set_parameter '{\"key\": \"webhook_url\",                \"value\": \"https://...\"}'\n"
         )

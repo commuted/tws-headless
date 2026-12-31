@@ -26,17 +26,17 @@ difference between two identical-looking observations:
     "no bars for 90 minutes"  on a half-day session that closed at 13:00 ET
     "no bars for 90 minutes"  at 11:00 ET on an ordinary Tuesday
 
-The first is normal and the second is a dead feed. Today the watchdog's
-_in_rth() and every other 09:30-16:00 weekday test in this repo cannot tell
-them apart: they hard-code the hours and explicitly do not model holidays or
+The first is normal and the second is a dead feed. A fixed 09:30-16:00
+weekday test cannot tell them apart, because it does not model holidays or
 early closes. classify_gap() below answers the question properly, from the
 exchange's own calendar, for any window the cached schedule covers — and
 says UNKNOWN rather than guessing when it does not cover it.
 
-NOT INTEGRATED. Nothing imports this module. It places no orders, opens no
-connection of its own, and changes no existing behaviour. The fetch helpers
-take an already-connected Portfolio (or anything with the same two request
-methods) so they can be driven from a plugin, a REPL, or a test.
+USED BY the watchdog (_in_rth, pre-open refresh) and gld_usd_swap (the close
+decision on early-close days). The module places no orders and opens no
+connection of its own. The fetch helpers take an already-connected Portfolio
+(or anything with the same two request methods) so they can be driven from a
+plugin, a REPL, or a test.
 
 Offline use:
 
