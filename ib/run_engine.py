@@ -22,6 +22,7 @@ Command line options:
 
 import argparse
 import asyncio
+import copy
 import logging
 import sys
 import os
@@ -735,6 +736,28 @@ def main():
 
 
 _STATE_DISPLAY = {"started": "running", "loaded": "idle"}
+
+
+def _smart_routed(contract):
+    """A copy of a position's contract that IB will route via SMART.
+
+    Contracts from reqPositions carry the listing venue in `exchange`
+    (GLD/SPY come back as ARCA). Ordering on one as-is is a direct-routed
+    order; with the Gateway's direct-routing precaution on, IB answers 10311
+    and discards it (error 201). Seen on paper 2026-12-30 with `ibctl order
+    buy SPY 1`, and the same would hit `sell` and the emergency liquidation.
+    Stocks and ETFs go via SMART with the listing kept as primaryExchange;
+    other security types are left alone."""
+    if contract is None or getattr(contract, "secType", "") != "STK":
+        return contract
+    exchange = getattr(contract, "exchange", "") or ""
+    if exchange == "SMART":
+        return contract
+    routed = copy.copy(contract)
+    if exchange and not getattr(routed, "primaryExchange", ""):
+        routed.primaryExchange = exchange
+    routed.exchange = "SMART"
+    return routed
 
 
 def _display_state(raw: str) -> str:
@@ -1517,7 +1540,7 @@ class EngineCommandHandler:
             for pos in positions:
                 if pos.contract and pos.quantity > 0:
                     order_id = portfolio.place_market_order(
-                        contract=pos.contract,
+                        contract=_smart_routed(pos.contract),
                         action="SELL",
                         quantity=pos.quantity,
                         operator_id=portfolio.manual_operator_id,
@@ -1591,7 +1614,7 @@ class EngineCommandHandler:
             )
 
         order_id = portfolio.place_market_order(
-            contract=pos.contract,
+            contract=_smart_routed(pos.contract),
             action="SELL",
             quantity=quantity,
             operator_id=portfolio.manual_operator_id,
@@ -1633,7 +1656,7 @@ class EngineCommandHandler:
         portfolio = self.engine.portfolio
         pos = portfolio.get_position(symbol)
         if pos and pos.contract:
-            contract = pos.contract
+            contract = _smart_routed(pos.contract)
             est_price = pos.current_price
         else:
             return CommandResult(
@@ -2020,7 +2043,7 @@ class EngineCommandHandler:
         portfolio = self.engine.portfolio
         pos = portfolio.get_position(symbol)
         if pos and pos.contract:
-            contract = pos.contract
+            contract = _smart_routed(pos.contract)
         else:
             return CommandResult(
                 status=CommandStatus.ERROR,

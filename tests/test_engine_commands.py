@@ -1193,3 +1193,41 @@ class TestForexPairParsing:
         from ib.contract_builder import ContractBuilder
         with pytest.raises(TypeError):
             ContractBuilder.forex("EUR")
+
+
+class TestSmartRouted:
+    """Position contracts from reqPositions name the listing venue (ARCA for
+    SPY/GLD). Ordering on them as-is is direct routing, which the Gateway's
+    precaution discards (10311 then 201, seen on paper 2026-12-30)."""
+
+    @staticmethod
+    def _contract(sec_type="STK", exchange="ARCA", primary=""):
+        from ibapi.contract import Contract
+        c = Contract()
+        c.symbol, c.secType, c.exchange, c.primaryExchange = "SPY", sec_type, exchange, primary
+        c.conId = 756733
+        return c
+
+    def test_listing_venue_becomes_primary(self):
+        from ib.run_engine import _smart_routed
+        original = self._contract()
+        routed = _smart_routed(original)
+        assert (routed.exchange, routed.primaryExchange, routed.conId) == ("SMART", "ARCA", 756733)
+        assert original.exchange == "ARCA"          # position's contract untouched
+
+    def test_existing_primary_kept(self):
+        from ib.run_engine import _smart_routed
+        routed = _smart_routed(self._contract(exchange="NYSE", primary="ARCA"))
+        assert (routed.exchange, routed.primaryExchange) == ("SMART", "ARCA")
+
+    def test_smart_and_non_stock_unchanged(self):
+        from ib.run_engine import _smart_routed
+        smart = self._contract(exchange="SMART")
+        assert _smart_routed(smart) is smart
+        fut = self._contract(sec_type="FUT", exchange="CME")
+        assert _smart_routed(fut) is fut
+        assert _smart_routed(None) is None
+
+    def test_blank_exchange_gets_smart(self):
+        from ib.run_engine import _smart_routed
+        assert _smart_routed(self._contract(exchange="")).exchange == "SMART"
