@@ -521,6 +521,24 @@ class TestFillsUpdateHoldings:
         assert plugin.holdings.get_position("GLD") is None
         assert plugin.holdings.current_cash == pytest.approx(40 * 245.0)
 
+    def test_commission_charged_to_cash(self, tmp_path):
+        """Commissions were never booked, so each one ($1.00-$1.37 live)
+        leaked into the reconcile residual as a cash_mismatch."""
+        import json
+        plugin = self._loaded(tmp_path)
+        plugin.holdings.add_cash(1_000.0)
+        plugin.on_commission("00015964.6b35076d.01.01", 1.367591, -394.88, "USD")
+        assert plugin.holdings.current_cash == pytest.approx(1_000.0 - 1.367591)
+        data = json.loads((plugin.plugin_dir / "holdings.json").read_text())
+        assert data["current_holdings"]["cash"] == pytest.approx(1_000.0 - 1.367591)
+
+    def test_non_usd_or_empty_commission_not_booked(self, tmp_path):
+        plugin = self._loaded(tmp_path)
+        plugin.holdings.add_cash(1_000.0)
+        plugin.on_commission("e1", 2.0, 0.0, "EUR")
+        plugin.on_commission("e2", 0.0, 0.0, "USD")
+        assert plugin.holdings.current_cash == pytest.approx(1_000.0)
+
     def test_fill_persists_holdings_to_disk(self, tmp_path):
         import json
 

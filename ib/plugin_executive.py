@@ -924,7 +924,10 @@ class PluginExecutive:
             )
             account = self.portfolio.get_account_summary()
             if account and account.is_valid:
-                summary["account"]["total_cash"] = account.available_funds or 0.0
+                cash = getattr(account, "cash", None)
+                if not isinstance(cash, (int, float)):
+                    cash = account.available_funds or 0.0
+                summary["account"]["total_cash"] = cash
 
         for iid, config in self._plugins.items():
             plugin = config.plugin
@@ -1383,9 +1386,38 @@ class PluginExecutive:
                         report["summary"]["positions_removed_from_plugins"] += 1
 
         # 3. Reconcile cash
-        account_summary = self.portfolio.get_account_summary()
+        #
+        # _unassigned cash is the residual (account cash − every plugin's
+        # cash), so the account figure must be at least as new as the plugin
+        # ledgers. It used to come from the snapshot taken at the last
+        # load() (startup or reconnect) while plugin ledgers move at every
+        # fill: each fill shifted the residual by its whole notional (a
+        # 55-GLD sale moved ~$17.8k out of _unassigned until the nightly
+        # reconnect reloaded the account), and a cash_mismatch was "fixed"
+        # after every fill and again after every reload. So refresh first,
+        # and if the snapshot still predates the latest fill, leave cash
+        # alone rather than adjust against a stale number.
+        account_summary = None
+        if hasattr(self.portfolio, "refresh_account_summary"):
+            try:
+                self.portfolio.refresh_account_summary()
+            except Exception as e:
+                logger.warning(f"Account summary refresh failed: {e}")
+        snapshot_at = getattr(self.portfolio, "account_summary_at", None)
+        last_fill_at = getattr(self.portfolio, "last_fill_at", None)
+        if (isinstance(snapshot_at, (int, float)) and isinstance(last_fill_at, (int, float))
+                and snapshot_at < last_fill_at):
+            logger.info("Cash reconciliation skipped: account snapshot predates "
+                        "the latest fill")
+            report["cash_skipped"] = "account snapshot predates the latest fill"
+        else:
+            account_summary = self.portfolio.get_account_summary()
         if account_summary and account_summary.is_valid:
-            account_cash = account_summary.available_funds or 0.0
+            # TotalCashValue, not AvailableFunds: see AccountSummary.cash.
+            # (getattr keeps duck-typed summaries without the property working.)
+            account_cash = getattr(account_summary, "cash", None)
+            if not isinstance(account_cash, (int, float)):
+                account_cash = account_summary.available_funds or 0.0
 
             # Calculate total cash claimed by plugins
             total_claimed_cash = 0.0
@@ -3910,7 +3942,26 @@ class PluginExecutive:
         """
         pending = self._pending_commissions.get(order_id)
         if not pending:
-            logger.debug(f"No pending commission info for order {order_id}")
+            # Placed by a plugin straight through the portfolio (not the
+            # reconciler), so there is no allocation record — but the owner
+            # is known from register_order_for_plugin. Without this, no
+            # direct-order plugin was ever told its costs, and every
+            # commission leaked out of its ledger into the reconcile residual.
+            owners = self._order_id_to_plugins.get(order_id, [])
+            if not owners:
+                logger.debug(f"No pending commission info for order {order_id}")
+                return
+            share = 1.0 / len(owners)
+            for name in owners:
+                _, cfg = self._resolve_plugin(name)
+                if not (cfg and cfg.plugin):
+                    continue
+                try:
+                    cfg.plugin.on_commission(exec_id, commission * share,
+                                             realized_pnl * share, currency)
+                except Exception as e:
+                    logger.error(f"Plugin {name} raised in on_commission: {e}",
+                                 exc_info=True)
             return
 
         # Get allocation percentages from reconciler

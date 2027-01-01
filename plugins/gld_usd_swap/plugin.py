@@ -2967,6 +2967,26 @@ class GldUsdSwapPlugin(PluginBase):
             self.holdings.add_cash(qty * price)
         self.save_holdings()
 
+    def on_commission(self, exec_id: str, commission: float,
+                      realized_pnl: float, currency: str) -> None:
+        """Charge the execution's commission to this plugin's cash.
+
+        Fills book price × quantity only. Until this existed, every
+        commission ($1.00-$1.37 a trade live) was left in the ledger and
+        resurfaced as a cash_mismatch the reconcile pushed onto _unassigned.
+        The executive only calls this for new executions, not replays after
+        a reconnect or restart, so each commission is charged once.
+        """
+        if not self.holdings or not commission or commission <= 0:
+            return
+        if currency and currency.upper() != "USD":
+            logger.warning(f"Commission {commission} {currency} on {exec_id} "
+                           f"not booked: ledger is USD-only")
+            return
+        self.holdings.add_cash(-commission)
+        self.save_holdings()
+        logger.info(f"Commission ${commission:.2f} booked to cash (exec {exec_id})")
+
     def on_order_status(self, order_record) -> None:
         from ib.models import OrderStatus
         if order_record.status not in (

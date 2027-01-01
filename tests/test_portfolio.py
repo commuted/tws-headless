@@ -109,6 +109,9 @@ def portfolio_instance(mock_ibapi):
         portfolio._last_bars = {}
         portfolio._account_summary = {}
         portfolio._account_summary_done = asyncio.Event()
+        portfolio._account_summary_waiters = {}
+        portfolio.account_summary_at = 0.0
+        portfolio.last_fill_at = 0.0
         portfolio._orders = {}
         portfolio._orders_lock = Lock()
         portfolio._pending_orders = {}
@@ -2246,7 +2249,16 @@ class TestPnLCallbacks:
         data = portfolio_instance._on_pnl.call_args[0][0]
         assert data.symbol == ""
 
-    def test_commission_currency_forwarded(self, portfolio_instance):
+    @pytest.fixture
+    def isolated_db(self, tmp_path):
+        """A fresh execution DB, so exec_ids from earlier runs (or the real
+        ~/.ib_executions.db) can't make a report read as a replay."""
+        from execution_db import ExecutionDatabase
+        db = ExecutionDatabase(tmp_path / "executions.db")
+        with patch("portfolio.get_execution_db", return_value=db):
+            yield db
+
+    def test_commission_currency_forwarded(self, portfolio_instance, isolated_db):
         """commissionAndFeesReport() passes currency through _on_commission."""
         # commissionAndFeesReport uses fields not in the P&L fixture
         portfolio_instance._commission_reports = {}
@@ -2323,3 +2335,122 @@ class TestWaitForPositions:
 
         assert asyncio.run(scenario()) is True
         assert order == ["positionEnd", "waiter_resumed"]
+
+
+class TestCommissionReplay:
+    """IB re-sends the day's executions and commission reports on every
+    load() (each reconnect, including the nightly Gateway restart, and every
+    engine start). Seen live 2026-12-29 20:16: three commissions from that
+    day re-reported. Only a NEW execution's commission may be dispatched, or
+    a plugin that books costs pays them again after each reconnect."""
+
+    @pytest.fixture
+    def isolated_db(self, tmp_path):
+        from execution_db import ExecutionDatabase
+        db = ExecutionDatabase(tmp_path / "executions.db")
+        with patch("portfolio.get_execution_db", return_value=db):
+            yield db
+
+    @staticmethod
+    def _report(exec_id, amount=1.0):
+        r = MagicMock()
+        r.execId = exec_id
+        r.commissionAndFees = amount
+        r.realizedPNL = 0.0
+        r.currency = "USD"
+        return r
+
+    def _wire(self, portfolio_instance):
+        portfolio_instance._commission_reports = {}
+        portfolio_instance._callbacks = {}
+        received = []
+        portfolio_instance._on_commission = lambda *a: received.append(a)
+        return received
+
+    def test_same_exec_id_dispatched_once(self, portfolio_instance, isolated_db):
+        received = self._wire(portfolio_instance)
+        portfolio_instance.commissionAndFeesReport(self._report("e1", 1.09))
+        portfolio_instance.commissionAndFeesReport(self._report("e1", 1.09))
+        assert [r[0] for r in received] == ["e1"]
+
+    def test_replay_after_restart_not_dispatched(self, portfolio_instance, isolated_db):
+        """A new process has an empty in-memory map; the DB still knows."""
+        received = self._wire(portfolio_instance)
+        portfolio_instance.commissionAndFeesReport(self._report("e2"))
+        portfolio_instance._commission_reports = {}          # "restart"
+        portfolio_instance.commissionAndFeesReport(self._report("e2"))
+        assert len(received) == 1
+
+    def test_last_fill_at_moves_only_on_new_executions(self, portfolio_instance, isolated_db):
+        self._wire(portfolio_instance)
+        portfolio_instance.commissionAndFeesReport(self._report("e3"))
+        first = portfolio_instance.last_fill_at
+        assert first > 0
+        portfolio_instance.last_fill_at = 0.0
+        portfolio_instance.commissionAndFeesReport(self._report("e3"))
+        assert portfolio_instance.last_fill_at == 0.0
+
+
+class TestRefreshAccountSummary:
+    """reconcile_with_account needs a snapshot newer than the last fill;
+    refresh_account_summary() fetches one from a worker thread."""
+
+    def _answering(self, portfolio_instance):
+        import threading as _t
+        portfolio_instance.cancelAccountSummary = MagicMock()
+        portfolio_instance.get_next_req_id = MagicMock(return_value=4242)
+
+        def req(req_id, group, tags):
+            # IB answers on its own thread
+            _t.Thread(target=portfolio_instance.accountSummaryEnd,
+                      args=(req_id,)).start()
+        portfolio_instance.reqAccountSummary = MagicMock(side_effect=req)
+
+    def test_returns_true_and_stamps_time(self, portfolio_instance):
+        self._answering(portfolio_instance)
+        with patch.object(type(portfolio_instance), "connected",
+                          new_callable=PropertyMock, return_value=True):
+            assert portfolio_instance.refresh_account_summary(timeout=2) is True
+        assert portfolio_instance.account_summary_at > 0
+        portfolio_instance.cancelAccountSummary.assert_called_once_with(4242)
+        assert portfolio_instance._account_summary_waiters == {}
+
+    def test_times_out_without_answer(self, portfolio_instance):
+        portfolio_instance.cancelAccountSummary = MagicMock()
+        portfolio_instance.get_next_req_id = MagicMock(return_value=7)
+        portfolio_instance.reqAccountSummary = MagicMock()
+        with patch.object(type(portfolio_instance), "connected",
+                          new_callable=PropertyMock, return_value=True):
+            assert portfolio_instance.refresh_account_summary(timeout=0.05) is False
+        assert portfolio_instance._account_summary_waiters == {}
+
+    def test_refuses_on_the_event_loop(self, portfolio_instance):
+        """Waiting on the loop that delivers the answer would deadlock."""
+        portfolio_instance.reqAccountSummary = MagicMock()
+
+        async def on_loop():
+            return portfolio_instance.refresh_account_summary(timeout=5)
+
+        assert asyncio.run(on_loop()) is False
+        portfolio_instance.reqAccountSummary.assert_not_called()
+
+
+class TestAccountSummaryCash:
+    def test_total_cash_value_when_tag_present(self):
+        from models import AccountSummary
+        s = AccountSummary(account_id="X", net_liquidation=1.0, total_cash=742_281.63,
+                           available_funds=915_915.10,
+                           values={"TotalCashValue": {"value": "742281.63"}})
+        assert s.cash == 742_281.63
+
+    def test_available_funds_without_tag(self):
+        from models import AccountSummary
+        s = AccountSummary(account_id="X", net_liquidation=1.0, available_funds=500.0)
+        assert s.cash == 500.0
+
+    def test_snapshot_current_compares_to_last_fill(self, portfolio_instance):
+        portfolio_instance.account_summary_at = 100.0
+        portfolio_instance.last_fill_at = 200.0
+        assert portfolio_instance.account_snapshot_is_current() is False
+        portfolio_instance.account_summary_at = 300.0
+        assert portfolio_instance.account_snapshot_is_current() is True

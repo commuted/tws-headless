@@ -802,6 +802,46 @@ class TestCommissionAndPnL:
         assert received[0] == ("exec_abc", 2.50, 100.0, "USD")
 
 
+class TestDirectOrderCommission:
+    """Plugins that place orders straight through the portfolio (gld_usd_swap)
+    have no reconciler allocation record; their commissions used to stop at
+    'No pending commission info' and never reach the plugin."""
+
+    def _executive(self, *names):
+        executive = PluginExecutive(None, None)
+        received = {}
+
+        class CommPlugin(MockPlugin):
+            def on_commission(self, exec_id, commission, realized_pnl, currency):
+                received.setdefault(self.name, []).append((exec_id, commission, currency))
+
+        for n in names:
+            executive.register_plugin(CommPlugin(n))
+            executive.start_plugin(n)
+        return executive, received
+
+    def test_owner_receives_full_commission(self):
+        executive, received = self._executive("gld_usd_swap")
+        executive.register_order_for_plugin(93, "gld_usd_swap")
+        executive.register_execution_for_commission(93, "00015964.6b35076d.01.01")
+        executive._handle_commission_report("00015964.6b35076d.01.01", 1.367591, 0.0, "USD")
+        assert received == {"gld_usd_swap": [("00015964.6b35076d.01.01", 1.367591, "USD")]}
+
+    def test_unowned_order_ignored(self):
+        executive, received = self._executive("gld_usd_swap")
+        executive.register_execution_for_commission(94, "x")
+        executive._handle_commission_report("x", 1.0, 0.0, "USD")
+        assert received == {}
+
+    def test_shared_order_split_evenly(self):
+        executive, received = self._executive("a", "b")
+        executive.register_order_for_plugin(5, "a")
+        executive.register_order_for_plugin(5, "b")
+        executive.register_execution_for_commission(5, "e")
+        executive._handle_commission_report("e", 2.0, 0.0, "USD")
+        assert received == {"a": [("e", 1.0, "USD")], "b": [("e", 1.0, "USD")]}
+
+
 class TestPluginAbandon:
     """Tests for the compulsory abandon command."""
 

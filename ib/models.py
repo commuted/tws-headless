@@ -324,6 +324,17 @@ class AccountSummary:
         """Check if account summary has valid data"""
         return self.net_liquidation > 0
 
+    @property
+    def cash(self) -> float:
+        """Account cash as plugin ledgers count it: TotalCashValue (settled
+        or not), falling back to AvailableFunds only when IB did not send
+        the tag. AvailableFunds is a margin figure: $173k above cash on the
+        paper margin account, and it lags unsettled sale proceeds in the
+        live IRA."""
+        if isinstance(self.values, dict) and "TotalCashValue" in self.values:
+            return self.total_cash or 0.0
+        return self.available_funds or 0.0
+
 
 class OrderStatus(Enum):
     """Order status states"""

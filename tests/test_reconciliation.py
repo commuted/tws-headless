@@ -615,6 +615,71 @@ class TestReconcileWithAccount:
         assert [d for d in second["discrepancies"]
                 if d["type"] == "cash_mismatch"] == []
 
+    # --- cash snapshot freshness (live 2026-12-29/30) -------------------
+    #
+    # _unassigned cash is the residual of account cash minus plugin cash.
+    # Account cash came from the snapshot taken at the last load() while
+    # plugin ledgers move at each fill, so every fill shifted _unassigned by
+    # the trade's notional and the next reload shifted it back: a
+    # cash_mismatch "fixed" at 09:39, 16:39 and 20:39 every trading day.
+
+    def _fill_cycle(self, snapshot_at, last_fill_at, account_cash, refresh=None):
+        portfolio = MockPortfolio(positions=[], cash=account_cash)
+        portfolio.account_summary_at = snapshot_at
+        portfolio.last_fill_at = last_fill_at
+        if refresh is not None:
+            portfolio.refresh_account_summary = refresh(portfolio)
+        # Overnight state: 24,829.37 + 280.87 = 25,110.24 account cash.
+        # The open sale of 55 GLD @ 324.30 has just been booked by gld.
+        gld = MockPlugin("gld", cash=280.87 + 55 * 324.30, positions=[])
+        unassigned = MockPlugin("_unassigned", cash=24_829.37, is_system=True)
+        pe = self.create_executive(
+            portfolio=portfolio,
+            plugins={"gld": gld, "_unassigned": unassigned},
+            unassigned_plugin=unassigned,
+        )
+        return pe, unassigned
+
+    def test_cash_left_alone_when_snapshot_predates_fill(self):
+        # Snapshot still says last night's 25,110.24; the fill came later.
+        pe, unassigned = self._fill_cycle(snapshot_at=100.0, last_fill_at=200.0,
+                                          account_cash=25_110.24)
+        report = pe.reconcile_with_account()
+        assert not any(d["type"] == "cash_mismatch" for d in report["discrepancies"])
+        assert "cash_skipped" in report
+        assert unassigned.holdings.current_cash == pytest.approx(24_829.37)
+
+    def test_fresh_snapshot_after_fill_balances(self):
+        def refresh(portfolio):
+            def _refresh(timeout=10.0):
+                portfolio._cash = 25_110.24 + 55 * 324.30   # IB now shows the proceeds
+                portfolio.account_summary_at = 300.0
+                return True
+            return _refresh
+        pe, unassigned = self._fill_cycle(snapshot_at=100.0, last_fill_at=200.0,
+                                          account_cash=25_110.24, refresh=refresh)
+        report = pe.reconcile_with_account()
+        assert report["discrepancies"] == []
+        assert "cash_skipped" not in report
+        assert unassigned.holdings.current_cash == pytest.approx(24_829.37)
+
+    def test_total_cash_value_preferred_over_available_funds(self):
+        from ib.models import AccountSummary
+        summary = AccountSummary(
+            account_id="DU1234567", net_liquidation=20_000.0,
+            total_cash=9_000.0,
+            available_funds=5_000.0,      # e.g. unsettled proceeds excluded
+            values={"TotalCashValue": {"value": "9000", "currency": "USD"}})
+        portfolio = MockPortfolio(positions=[])
+        portfolio.get_account_summary = lambda: summary
+        unassigned = MockPlugin("_unassigned", cash=0.0, is_system=True)
+        pe = self.create_executive(portfolio=portfolio,
+                                   plugins={"_unassigned": unassigned},
+                                   unassigned_plugin=unassigned)
+        report = pe.reconcile_with_account()
+        disc = next(d for d in report["discrepancies"] if d["type"] == "cash_mismatch")
+        assert disc["account_cash"] == 9_000.0
+
     def test_stale_unassigned_position_removed(self):
         """A symbol _unassigned holds but the account doesn't is stale
         bookkeeping and gets dropped."""

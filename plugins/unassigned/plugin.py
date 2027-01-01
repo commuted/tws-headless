@@ -225,11 +225,29 @@ class UnassignedPlugin(PluginBase):
             if claimed_symbols is not None:
                 self._claimed_symbols = claimed_symbols
 
-            # Get account summary for cash
+            # Cash is the residual (account cash − every plugin's cash), so it
+            # follows the same rule as reconcile_with_account: TotalCashValue,
+            # and only from a snapshot taken after the latest fill. This runs
+            # at executive start and on every `ibctl summary`; with the
+            # snapshot from the last reconnect it shifted _unassigned by each
+            # fill's notional, and with AvailableFunds it undid reconcile.
+            refresh = getattr(self.portfolio, "refresh_account_summary", None)
+            if callable(refresh):
+                try:
+                    refresh()   # returns at once when called on the IB loop
+                except Exception as e:
+                    logger.debug(f"Account summary refresh failed: {e}")
+            is_current = getattr(self.portfolio, "account_snapshot_is_current", None)
+            stale = callable(is_current) and is_current() is False
             account = self.portfolio.get_account_summary()
-            if account and account.is_valid:
-                total_cash = account.available_funds or 0.0
-                self._cash_balance = max(0.0, total_cash - claimed_cash)
+            if stale:
+                logger.info("Unassigned cash left as is: account snapshot "
+                            "predates the latest fill")
+            elif account and account.is_valid:
+                cash = getattr(account, "cash", None)
+                if not isinstance(cash, (int, float)):
+                    cash = account.available_funds or 0.0
+                self._cash_balance = max(0.0, cash - claimed_cash)
             else:
                 # Try to get cash from portfolio
                 self._cash_balance = max(0.0, getattr(self.portfolio, 'cash', 0.0) - claimed_cash)

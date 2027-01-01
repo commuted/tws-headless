@@ -234,6 +234,11 @@ class Portfolio(IBClient):
         # Account data
         self._account_summary: Dict[str, AccountSummary] = {}
         self._account_summary_done = asyncio.Event()
+        # time.time() of the last COMPLETE summary (accountSummaryEnd), and
+        # per-request threading events for refresh_account_summary(), which
+        # waits from a thread other than the IB event loop.
+        self.account_summary_at: float = 0.0
+        self._account_summary_waiters: Dict[int, threading.Event] = {}
 
         # Forex cash balances (for synthetic forex positions from short sales)
         # When you sell EUR.USD, you get negative EUR cash balance instead of a position
@@ -301,6 +306,10 @@ class Portfolio(IBClient):
         # Commission tracking - maps exec_id to commission report
         self._commission_reports: Dict[str, "CommissionAndFeesReport"] = {}
         self._on_commission: Optional[Callable[[str, float, float, str], None]] = None
+        # time.time() of the last commission report for a NEW execution (a
+        # fill), not a replay. Cash reconciliation needs an account snapshot
+        # taken after this, or it books the fill's cash twice.
+        self.last_fill_at: float = 0.0
 
         # Tick-by-tick subscriptions
         self._tbt_subscriptions: Dict[int, str] = {}   # reqId -> symbol
@@ -449,6 +458,48 @@ class Portfolio(IBClient):
         if account is None and self.managed_accounts:
             account = self.managed_accounts[0]
         return self._account_summary.get(account)
+
+    def account_snapshot_is_current(self) -> bool:
+        """True if the account summary was taken after the latest fill.
+
+        Plugin ledgers book a fill the moment it arrives; the account
+        summary is a snapshot. Anything that derives cash from the two
+        together (the _unassigned residual) must not use a snapshot older
+        than the last fill, or it counts that fill's cash twice."""
+        return self.account_summary_at >= self.last_fill_at
+
+    def refresh_account_summary(self, timeout: float = 10.0) -> bool:
+        """Re-request the account summary and block until it has arrived.
+
+        For callers on a worker thread (the watchdog's monitor, the startup
+        reconcile's to_thread). The answer is delivered on the IB event loop,
+        so waiting ON that loop would deadlock: there it returns False at
+        once and the caller keeps the snapshot it has.
+
+        Returns True if a complete summary arrived within `timeout`.
+        """
+        try:
+            asyncio.get_running_loop()
+            return False
+        except RuntimeError:
+            pass
+        if not self.connected:
+            return False
+        req_id = self.get_next_req_id()
+        done = threading.Event()
+        self._account_summary_waiters[req_id] = done
+        try:
+            self.reqAccountSummary(req_id, "All", AccountSummaryTags.AllTags)
+            ok = done.wait(timeout)
+        finally:
+            self._account_summary_waiters.pop(req_id, None)
+            try:
+                self.cancelAccountSummary(req_id)
+            except Exception:                                  # pragma: no cover
+                pass
+        if not ok:
+            logger.warning(f"Account summary refresh timed out after {timeout:.0f}s")
+        return ok
 
     # =========================================================================
     # P&L Subscriptions
@@ -2401,7 +2452,11 @@ class Portfolio(IBClient):
     def accountSummaryEnd(self, reqId: int):
         """Called when account summary is complete"""
         logger.debug("Account summary complete")
+        self.account_summary_at = time.time()
         self._account_summary_done.set()
+        waiter = self._account_summary_waiters.pop(reqId, None)
+        if waiter is not None:
+            waiter.set()
 
         if "accountSummaryEnd" in self._callbacks:
             self._callbacks["accountSummaryEnd"]()
@@ -2757,8 +2812,18 @@ class Portfolio(IBClient):
             f"commission=${commission:.2f} {currency}, realized_pnl={realized_pnl_display}"
         )
 
+        # A commission for an exec_id already seen is a REPLAY: IB re-sends
+        # the day's executions and their commission reports whenever they are
+        # re-requested (every reconnect runs load(), including the nightly
+        # Gateway restart, and every engine start). Only a new one is a cost
+        # anyone should book. The DB check makes that hold across restarts.
+        is_new = exec_id not in self._commission_reports
+
         # Store to database
         try:
+            db = get_execution_db()
+            if is_new and db.has_commission(exec_id):
+                is_new = False
             comm_record = CommissionRecord(
                 exec_id=exec_id,
                 commission=commission,
@@ -2767,7 +2832,6 @@ class Portfolio(IBClient):
                 timestamp=datetime.now(),
             )
 
-            db = get_execution_db()
             db.insert_commission(comm_record)
 
         except Exception as e:
@@ -2784,9 +2848,13 @@ class Portfolio(IBClient):
         )
         self._commission_reports[exec_id] = report
 
-        # Notify callback if registered
-        if self._on_commission:
-            self._on_commission(exec_id, commission, realized_pnl, currency)
+        # Notify the cost-booking callback for new executions only.
+        if is_new:
+            self.last_fill_at = time.time()
+            if self._on_commission:
+                self._on_commission(exec_id, commission, realized_pnl, currency)
+        else:
+            logger.debug(f"Commission for exec_id={exec_id} is a replay; not re-dispatched")
 
         if "commissionReport" in self._callbacks:
             self._callbacks["commissionReport"](commissionAndFeesReport)

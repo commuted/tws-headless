@@ -1358,7 +1358,9 @@ class EngineCommandHandler:
             # Get cash from account or plugin executive
             cash_balance = 0.0
             if account and account.is_valid:
-                cash_balance = account.available_funds or 0.0
+                cash_balance = getattr(account, "cash", None)
+                if not isinstance(cash_balance, (int, float)):
+                    cash_balance = account.available_funds or 0.0
 
             account_data = {
                 "total_value": total_value,

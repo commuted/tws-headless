@@ -214,6 +214,53 @@ class TestUnassignedPluginSync:
         assert symbols == ["SPY"]
 
 
+class TestUnassignedSyncCashRule:
+    """sync_from_portfolio (run at executive start and on every `ibctl
+    summary`) must compute cash the way reconcile_with_account does, or the
+    two keep overwriting each other. Seen on paper 2026-12-30: startup
+    reconcile set $742,281.63 (TotalCashValue), the start-time sync wrote
+    $915,915.10 (AvailableFunds) two seconds later."""
+
+    def _portfolio(self, snapshot_at=100.0, last_fill_at=50.0):
+        from ib.models import AccountSummary
+        portfolio = MockPortfolio()
+        portfolio._account_summary = AccountSummary(
+            account_id="DU1234567", net_liquidation=982_527.65,
+            total_cash=742_281.63, available_funds=915_915.10,
+            values={"TotalCashValue": {"value": "742281.63", "currency": "USD"}})
+        portfolio.account_summary_at = snapshot_at
+        portfolio.last_fill_at = last_fill_at
+        portfolio.account_snapshot_is_current = (
+            lambda: portfolio.account_summary_at >= portfolio.last_fill_at)
+        portfolio.refresh_account_summary = Mock(return_value=False)
+        return portfolio
+
+    def _plugin(self, portfolio):
+        plugin = UnassignedPlugin(portfolio=portfolio)
+        plugin.load()
+        plugin.start()
+        return plugin
+
+    def test_uses_total_cash_value(self):
+        plugin = self._plugin(self._portfolio())
+        assert plugin.sync_from_portfolio(claimed_symbols=set(), claimed_cash=1_000.0)
+        assert plugin.get_effective_holdings()["cash"] == pytest.approx(741_281.63)
+
+    def test_stale_snapshot_leaves_cash_alone(self):
+        portfolio = self._portfolio(snapshot_at=100.0, last_fill_at=200.0)
+        plugin = self._plugin(portfolio)
+        plugin.set_cash_balance(24_829.37)
+        assert plugin.sync_from_portfolio(claimed_symbols=set(), claimed_cash=18_116.37)
+        assert plugin.get_effective_holdings()["cash"] == pytest.approx(24_829.37)
+        portfolio.refresh_account_summary.assert_called_once()
+
+    def test_falls_back_to_available_funds_without_tag(self):
+        # The legacy mock has no TotalCashValue at all.
+        plugin = self._plugin(MockPortfolio())
+        assert plugin.sync_from_portfolio(claimed_symbols=set(), claimed_cash=0.0)
+        assert plugin.get_effective_holdings()["cash"] == 10_000.0
+
+
 class TestUnassignedPluginCashTracking:
     """Test cash balance tracking"""
 

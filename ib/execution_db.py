@@ -249,6 +249,18 @@ class ExecutionDatabase:
             logger.error(f"Failed to insert execution: {e}")
             return False
 
+    def has_commission(self, exec_id: str) -> bool:
+        """True if a commission for `exec_id` is already stored (False on error)."""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM commissions WHERE exec_id = ? LIMIT 1", (exec_id,)
+                ).fetchone()
+                return row is not None
+        except Exception as e:
+            logger.error(f"Failed to look up commission {exec_id}: {e}")
+            return False
+
     def insert_commission(self, commission: CommissionRecord) -> bool:
         """
         Insert a commission record.
